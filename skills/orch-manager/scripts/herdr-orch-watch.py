@@ -41,6 +41,37 @@ _TOKENS_RE = re.compile(r"[↑↓]\s*[\d.,]+k?\s*tokens", re.I)
 _INTERRUPT_HINT_RE = re.compile(r"(?:esc\s+)?(?:esc|ctrl\+c)(?:\s+to)?\s+interrupt", re.I)
 _FINGERPRINT_DROP_RE = re.compile(r"[\W_]+", re.UNICODE)
 
+# Herdr's detection manifests (copilot/codex/claude) match these phrases ANYWHERE in recent output.
+# Text pasted into the Manager (wakeup digests) must never contain them, otherwise Herdr misreports
+# the Manager as working/blocked for as long as the text stays on screen and wakeups stall.
+_UI_TRIGGER_SUBS = [
+    (re.compile(r"↑/↓(?:\s+to\s+navigate)?", re.I), ""),
+    (re.compile(r"\b(?:enter|tab|ctrl\+[a-z])\s+(?:to\s+)?(?:select|confirm|submit|accept|amend|explain)\b", re.I), ""),
+    (re.compile(r"\besc(?:\s+again)?(?:\s+to)?\s+(?:cancel|interrupt|stop)\b", re.I), "Escape"),
+    (re.compile(r"\b(?:do you want to|would you like to)\b", re.I), "asks to"),
+    (re.compile(r"\[y/n\]", re.I), "(y or n)"),
+    (re.compile(r"\byes \(y\)", re.I), "yes/y"),
+    (re.compile(r"\bwaiting for permission\b", re.I), "awaiting approval"),
+    (re.compile(r"\bbash command\b", re.I), "shell command"),
+    (re.compile(r"\bbash\(", re.I), "bash ("),
+    (re.compile(r"\bcontains expansion\b", re.I), "has expansion"),
+]
+_DIALOG_EDGE_RE = re.compile(r"^[\s│║|╭╰╮╯]+|[\s│║|╭╰╮╯]+$")
+_BOX_ONLY_RE = re.compile(r"^[\s│║|╭╰╮╯─═┄┈�]*$")
+_UI_HINT_LINE_RE = re.compile(r"↑/↓|\b(?:enter|esc)\s+(?:again\s+)?(?:to\s+)?(?:select|confirm|cancel|navigate)\b", re.I)
+_OPTION_LINE_RE = re.compile(r"^(?:[❯›>]\s*)?\d+\.\s")
+# A working agent shows one of these in its bottom status lines (Copilot "◉ Working · …",
+# Codex "• Working (12s • esc to interrupt)", Claude "✻ … (esc to interrupt)"). Plain prose such as
+# "worker-1 is working on T-01" must not count, or a misdetected Manager would never be woken.
+_WORKING_FOOTER_RE = re.compile(r"\b(?:esc|ctrl\+c)\b.{0,24}\b(?:interrupt|cancel)\b|^\W*Working\s*[·(]", re.I)
+
+
+def sanitize_for_agent_ui(text: str) -> str:
+    """Neutralize phrases that Herdr would treat as live working/blocked UI in the receiving pane."""
+    for pattern, repl in _UI_TRIGGER_SUBS:
+        text = pattern.sub(repl, text)
+    return text
+
 
 def normalize_pane_text(text: str, status: str | None = None) -> list[str]:
     """Remove known bottom composer chrome while preserving in-body prompts/dialogs."""
@@ -376,6 +407,53 @@ class HerdrClient:
             raise
         return json.loads(raw) if raw else {}
 
+    def get_pane(self, pane_id: str) -> dict[str, Any]:
+        data = self._run_json(["pane", "get", pane_id])
+        pane = (data.get("result") or {}).get("pane") if isinstance(data, dict) else None
+        if not isinstance(pane, dict):
+            raise HerdrError(f"Unexpected `pane get` payload for {pane_id}")
+        return pane
+
+    def list_panes(self, workspace: str | None = None) -> list[dict[str, Any]]:
+        args = ["pane", "list"] + (["--workspace", workspace] if workspace else [])
+        data = self._run_json(args)
+        panes = (data.get("result") or {}).get("panes") if isinstance(data, dict) else None
+        return [p for p in panes or [] if isinstance(p, dict)]
+
+    def pane_process_info(self, pane_id: str) -> dict[str, Any]:
+        data = self._run_json(["pane", "process-info", "--pane", pane_id])
+        info = (data.get("result") or {}).get("process_info") if isinstance(data, dict) else None
+        if not isinstance(info, dict):
+            raise HerdrError(f"Unexpected `pane process-info` payload for {pane_id}")
+        return info
+
+    def create_tab(self, workspace: str, cwd: str, label: str) -> str:
+        """Create a background tab and return its root pane ID."""
+        args = ["tab", "create"] + (["--workspace", workspace] if workspace else [])
+        data = self._run_json(args + ["--cwd", cwd, "--label", label, "--no-focus"])
+        pane = (data.get("result") or {}).get("root_pane") if isinstance(data, dict) else None
+        if not isinstance(pane, dict) or not pane.get("pane_id"):
+            raise HerdrError("Unexpected `tab create` payload")
+        return str(pane["pane_id"])
+
+    def run_in_pane(self, pane_id: str, command: str) -> None:
+        self._run_text(["pane", "run", pane_id, command])
+
+    def rename_pane(self, pane_id: str, label: str) -> None:
+        self._run_text(["pane", "rename", pane_id, label])
+
+    def close_pane(self, pane_id: str) -> None:
+        self._run_text(["pane", "close", pane_id])
+
+    def start_agent(self, name: str, kind: str, pane_id: str, agent_args: Sequence[str], timeout_ms: int = 60000) -> None:
+        args = ["agent", "start", name, "--kind", kind, "--pane", pane_id, "--timeout", str(timeout_ms)]
+        if agent_args:
+            args += ["--", *agent_args]
+        self._run_text(args, timeout=timeout_ms / 1000 + 15)
+
+    def send_keys(self, target: str, *keys: str) -> None:
+        self._run_text(["agent", "send-keys", target, *keys])
+
 
 def parse_terminal_marker(text: str, status: str | None = None) -> MarkerInfo | None:
     """Read a handoff marker only from the end of the visible assistant content."""
@@ -391,11 +469,19 @@ def parse_terminal_marker(text: str, status: str | None = None) -> MarkerInfo | 
 
 
 def extract_tail_excerpt(text: str, max_lines: int = 4, max_chars: int = 160, status: str | None = None) -> list[str]:
-    """Return the last few non-empty, non-chrome lines truncated for low token cost."""
+    """Return the last few meaningful lines truncated for low token cost.
+
+    Dialog box borders, navigation hints and (for blocked panes) numbered option lines are dropped
+    so a blocked excerpt shows the actual question/command instead of `esc to cancel` chrome.
+    """
     meaningful: list[str] = []
     for line in reversed(normalize_pane_text(text, status)):
-        cleaned = line.strip()
-        if not cleaned or _RULE_RE.fullmatch(cleaned):
+        cleaned = _DIALOG_EDGE_RE.sub("", line).strip()
+        if not cleaned or _RULE_RE.fullmatch(cleaned) or _BOX_ONLY_RE.fullmatch(cleaned):
+            continue
+        if _UI_HINT_LINE_RE.search(cleaned):
+            continue
+        if status == "blocked" and _OPTION_LINE_RE.match(cleaned):
             continue
         if len(cleaned) > max_chars:
             cleaned = cleaned[: max_chars - 1] + "…"
@@ -468,7 +554,7 @@ def build_worker_prompt(prompt: str, task_id: str, reports_dir: Path) -> str:
     return f"{prompt.rstrip()}\n\n{suffix}\n"
 
 
-def format_event_digest(events: Sequence[WatchEvent], state_path: Path) -> str:
+def format_event_digest(events: Sequence[WatchEvent], state_path: Path, hint: str = "") -> str:
     """Format at most ten event lines for a Manager wakeup."""
     lines = [f"[orch-watch] {len(events)} event(s) — state: {state_path.as_posix()}"]
     for ev in events[:10]:
@@ -490,14 +576,30 @@ def format_event_digest(events: Sequence[WatchEvent], state_path: Path) -> str:
         if ev.note:
             parts.append(ev.note)
         if ev.kind in ("blocked", "stalled") and ev.tail_excerpt:
-            parts.append("tail: " + " // ".join(ev.tail_excerpt[-2:]))
+            parts.append("tail: " + " // ".join(ev.tail_excerpt[-3:]))
         lines.append(" | ".join(parts))
     if len(events) > 10:
         lines.append(f"… +{len(events) - 10} more (see events.log)")
+    if hint:
+        lines.append(hint)
     lines.append(
-        f"Next: inspect listed report(s) only, update {state_path.as_posix()}, and advance Next Action."
+        f"Next (orch-manager skill): if you lack context (e.g. after /clear), read {state_path.as_posix()} first; "
+        f"then read only the listed report(s), update {state_path.as_posix()}, and advance Next Action."
     )
-    return "\n".join(lines)
+    return sanitize_for_agent_ui("\n".join(lines))
+
+
+def write_json_atomic(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.stem}-", suffix=".json", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(data, out, ensure_ascii=False, indent=2)
+            out.write("\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def load_tasks(orch_dir: Path) -> dict[str, dict[str, Any]]:
@@ -918,6 +1020,32 @@ class NotifyGate:
     uncertain_events: list[WatchEvent] = dataclasses.field(default_factory=list)
     confirmed_events: list[WatchEvent] = dataclasses.field(default_factory=list)
     stuck_warned: bool = False
+    hint: str = ""
+    # Herdr can misreport an idle Manager as working (e.g. a detection phrase left in its scrollback).
+    stale_fp: str | None = None
+    stale_since: float = 0.0
+    forced: bool = False
+    delivery_fp: str | None = None
+
+
+def _visible_fingerprint(client: HerdrClient, target: str) -> tuple[str | None, list[str]]:
+    try:
+        text = client.read_agent(target, source="visible")
+    except HerdrError:
+        return None, []
+    return output_fingerprint(text), [line for line in text.splitlines() if line.strip()]
+
+
+def _manager_looks_idle(client: HerdrClient, target: str, gate: NotifyGate, ts: float, after_sec: float) -> bool:
+    """True when Herdr says `working` but the footer shows no working indicator and the screen is static."""
+    fp, lines = _visible_fingerprint(client, target)
+    if fp is None or any(_WORKING_FOOTER_RE.search(line) for line in lines[-6:]):
+        gate.stale_fp = None
+        return False
+    if fp != gate.stale_fp:
+        gate.stale_fp, gate.stale_since = fp, ts
+        return False
+    return ts - gate.stale_since >= after_sec
 
 
 def try_notify_manager(
@@ -927,6 +1055,7 @@ def try_notify_manager(
     state_path: Path,
     gate: NotifyGate | None = None,
     now: float | None = None,
+    idle_override_sec: float = 20.0,
 ) -> tuple[bool, str]:
     """Submit once, then confirm Manager activity before reporting delivery."""
     if not pending_events:
@@ -944,7 +1073,10 @@ def try_notify_manager(
         return False, f"manager lookup failed: {exc}"
 
     if gate.delivery_ts is not None:
-        if mgr.state_change_seq == gate.state_change_seq:
+        changed = False
+        if mgr.state_change_seq == gate.state_change_seq and gate.forced:
+            changed = _visible_fingerprint(client, manager_target)[0] not in (None, gate.delivery_fp)
+        if mgr.state_change_seq == gate.state_change_seq and not changed:
             if ts - gate.delivery_ts >= 15 and not gate.stuck_warned:
                 gate.stuck_warned = True
                 return False, "manager did not start after notification; pending events retained"
@@ -959,6 +1091,8 @@ def try_notify_manager(
         gate.state_change_seq = None
         gate.stuck_warned = False
         gate.backoff_sec = 1.0
+        gate.forced = False
+        gate.delivery_fp = None
         return True, "confirmed manager activity"
 
     if gate.error_seq is not None and mgr.state_change_seq != gate.error_seq:
@@ -978,10 +1112,16 @@ def try_notify_manager(
         gate.error_seq = None
         gate.error_ts = None
         gate.uncertain_events.clear()
-    if mgr.status not in ("idle", "done"):
+    forced = False
+    if mgr.status == "working" and idle_override_sec > 0 and _manager_looks_idle(
+            client, manager_target, gate, ts, idle_override_sec):
+        forced = True
+    elif mgr.status not in ("idle", "done"):
         return False, f"manager is {mgr.status}; queued {len(pending_events)} event(s)"
+    else:
+        gate.stale_fp = None
 
-    digest = format_event_digest(pending_events, state_path)
+    digest = format_event_digest(pending_events, state_path, gate.hint)
     try:
         client.prompt_agent(manager_target, digest, verify=False)
     except HerdrError as exc:
@@ -1002,6 +1142,11 @@ def try_notify_manager(
     gate.error_seq = None
     gate.error_ts = None
     gate.submitted_events = list(pending_events)
+    gate.forced = forced
+    gate.delivery_fp = gate.stale_fp if forced else None
+    gate.stale_fp = None
+    if forced:
+        return False, "manager reported working but looks idle (stale Herdr detection); submitted anyway"
     return False, "submitted; awaiting manager activity"
 
 
@@ -1226,23 +1371,33 @@ def cmd_dispatch(args: argparse.Namespace, client: HerdrClient) -> int:
     return 0
 
 
+def cli_parts() -> list[str]:
+    # Commands run *inside* a Herdr pane, whose environment already targets that pane's session.
+    # Passing --session there would also disable $HERDR_WORKSPACE_ID scoping, so it is omitted.
+    return [resolve_cli_command()]
+
+
+def build_resume_message(orch_dir: Path, manager: str, extra: str = "") -> str:
+    state_path = orch_dir / "STATE.md"
+    ensure_cli = shlex.join(cli_parts() + ["ensure-watcher", "--orch-dir", str(orch_dir), "--manager", manager])
+    status_cli = shlex.join(cli_parts() + ["status", "--orch-dir", str(orch_dir), "--manager", manager])
+    msg = (
+        f"[orch-manager resume] 读取 `{state_path.as_posix()}`，运行 `{ensure_cli}` 确保 watcher 在运行（幂等，已运行则不重复启动），"
+        f"运行 `{status_cli}` 核对各 worker 状态，"
+        f"如有新完成任务仅读取对应 `{orch_dir.as_posix()}/reports/<task_id>.md`，"
+        f"更新 `{state_path.as_posix()}` 并按 Next Action 继续推进。"
+    )
+    if extra:
+        msg += f"\n补充说明：{extra.strip()}"
+    return msg
+
+
 def cmd_resume(args: argparse.Namespace, client: HerdrClient) -> int:
     orch_dir = resolve_orch_dir(args)
     state_path = orch_dir / "STATE.md"
     if not state_path.exists():
         print(f"Warning: {state_path} does not exist yet.", file=sys.stderr)
-    status_parts = [resolve_cli_command()]
-    if args.session:
-        status_parts += ["--session", args.session]
-    status_parts += ["status", "--orch-dir", str(orch_dir), "--manager", args.manager]
-    cli = shlex.join(status_parts)
-    msg = (
-        f"读取 `{state_path.as_posix()}`，先核对 watcher pane 是否仍在运行以免重复启动，运行 `{cli}` 核对各 worker 状态，"
-        f"如有新完成任务仅读取对应 `{orch_dir.as_posix()}/reports/<task_id>.md`，"
-        f"更新 `{state_path.as_posix()}` 并按 Next Action 继续推进。"
-    )
-    if args.extra:
-        msg += f"\n补充说明：{args.extra.strip()}"
+    msg = build_resume_message(orch_dir, args.manager, args.extra)
 
     if args.dry_run:
         print(f"[dry-run] target={args.manager}")
@@ -1261,6 +1416,313 @@ def cmd_resume(args: argparse.Namespace, client: HerdrClient) -> int:
             return 3
         raise
     print(f"Sent stateless resume prompt to {args.manager}")
+    return 0
+
+
+WATCHER_LABEL = "orch-watcher"
+
+
+def watcher_daemon_orch_dir(proc: dict[str, Any]) -> Path | None:
+    """Return the resolved --orch-dir of a long-running `herdr-orch-watch watch --notify` process."""
+    argv = [str(a) for a in proc.get("argv") or []]
+    if not any("herdr-orch-watch" in a for a in argv) or "watch" not in argv:
+        return None
+    if "--once" in argv or "--notify" not in argv:
+        return None
+    raw = ".orch"
+    for i, arg in enumerate(argv):
+        if arg == "--orch-dir" and i + 1 < len(argv):
+            raw = argv[i + 1]
+        elif arg.startswith("--orch-dir="):
+            raw = arg.split("=", 1)[1]
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path(proc.get("cwd") or ".") / path
+    return path.resolve()
+
+
+def pane_watcher_state(client: HerdrClient, pane_id: str, orch_dir: Path) -> str:
+    """Classify a pane as `running` (our watcher), `idle_shell`, `busy` (other command) or `gone`."""
+    try:
+        info = client.pane_process_info(pane_id)
+    except HerdrError:
+        return "gone"
+    procs = info.get("foreground_processes") or []
+    if any(watcher_daemon_orch_dir(p) == orch_dir for p in procs if isinstance(p, dict)):
+        return "running"
+    shell_pid = info.get("shell_pid")
+    if not procs or info.get("foreground_process_group_id") == shell_pid:
+        return "idle_shell"
+    return "busy"
+
+
+def cmd_ensure_watcher(args: argparse.Namespace, client: HerdrClient) -> int:
+    if args.machine:
+        print("Error: ensure-watcher does not support --machine; start the watcher on that machine", file=sys.stderr)
+        return 2
+    orch_dir = resolve_orch_dir(args)
+    if args.dry_run:
+        return _ensure_watcher_locked(args, client, orch_dir)
+    orch_dir.mkdir(parents=True, exist_ok=True)
+    with (orch_dir / "watcher.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _ensure_watcher_locked(args, client, orch_dir)
+
+
+def _ensure_watcher_locked(args: argparse.Namespace, client: HerdrClient, orch_dir: Path) -> int:
+    record_path = orch_dir / "watcher.json"
+    manager = args.manager or ("" if args.session else os.environ.get("HERDR_PANE_ID", ""))
+    if not manager:
+        print("Error: --manager is required outside a Herdr pane", file=sys.stderr)
+        return 2
+    mgr = client.get_agent(manager)
+
+    command_parts = cli_parts() + ["watch", "--orch-dir", str(orch_dir), "--manager", manager, "--notify", manager]
+    command_parts += [a for a in args.watch_args if a != "--"]
+    command = shlex.join(command_parts)
+
+    record: dict[str, Any] = {}
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        pass
+    reuse_pane: str | None = None
+    recorded = str(record.get("pane_id") or "")
+    if recorded:
+        state = pane_watcher_state(client, recorded, orch_dir)
+        if state == "running":
+            print(f"Watcher already running in {recorded} ({record_path})")
+            return 0
+        if state == "idle_shell":
+            reuse_pane = recorded
+
+    if reuse_pane is None:
+        for pane in client.list_panes(mgr.workspace_id or None):
+            pid = str(pane.get("pane_id") or "")
+            if pid and pid != recorded and pane_watcher_state(client, pid, orch_dir) == "running":
+                if not args.dry_run:
+                    write_json_atomic(record_path, {**record, "pane_id": pid, "manager": manager,
+                                                    "adopted_at": time.time()})
+                print(f"Adopted already-running watcher in {pid} ({record_path})")
+                return 0
+
+    if args.dry_run:
+        where = reuse_pane or f"new background tab '{WATCHER_LABEL}' in workspace {mgr.workspace_id or '-'}"
+        print(f"[dry-run] {where}: {command}")
+        return 0
+
+    # One pane per tab: never split the Manager's tab, which quickly runs out of space.
+    pane_id = reuse_pane or client.create_tab(mgr.workspace_id, os.getcwd(), WATCHER_LABEL)
+    try:
+        client.rename_pane(pane_id, WATCHER_LABEL)
+    except HerdrError:
+        pass
+    client.run_in_pane(pane_id, command)
+
+    deadline = time.monotonic() + args.start_timeout
+    while time.monotonic() < deadline:
+        if pane_watcher_state(client, pane_id, orch_dir) == "running":
+            write_json_atomic(record_path, {"pane_id": pane_id, "manager": manager, "command": command,
+                                            "started_at": time.time()})
+            print(f"Started watcher in {pane_id} ({record_path})")
+            return 0
+        time.sleep(0.5)
+    print(f"Error: watcher did not start in {pane_id}; inspect with `herdr pane read {pane_id} --source visible`",
+          file=sys.stderr)
+    return 5
+
+
+CLEAR_REQUEST = "clear_request.json"
+CLEAR_REQUEST_TTL = 600
+
+
+def process_clear_request(
+    client: HerdrClient,
+    orch_dir: Path,
+    wait: Callable[[float], Any] = time.sleep,
+) -> tuple[str, str]:
+    """Execute a Manager's own `request-clear`: once its turn has ended, send `/clear`, then the resume prompt.
+
+    Returns (state, message) where state is none / waiting / done / error. The request file is
+    rewritten with phase=cleared after `/clear` so a failed resume is retried without clearing twice.
+    """
+    path = orch_dir / CLEAR_REQUEST
+    try:
+        req = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "none", ""
+    manager = str(req.get("manager") or "")
+    if not manager:
+        path.unlink(missing_ok=True)
+        return "error", "clear request without manager discarded"
+    try:
+        mgr = client.get_agent(manager)
+    except HerdrError as exc:
+        return "error", f"clear: manager lookup failed: {exc}"
+    if time.time() - float(req.get("requested_at") or 0) > CLEAR_REQUEST_TTL:
+        # Never hold wakeups forever (e.g. Herdr misreports the Manager as working).
+        path.unlink(missing_ok=True)
+        return "error", f"clear request for {manager} expired after {CLEAR_REQUEST_TTL}s; wakeups resume"
+    if mgr.status not in ("idle", "done") or time.time() - float(req.get("requested_at") or 0) < 2:
+        return "waiting", f"clear requested; waiting for {manager} to finish its turn"
+    if req.get("phase") != "cleared":
+        try:
+            client.prompt_agent(manager, "/clear", verify=False)
+        except HerdrError as exc:
+            return "error", f"clear: /clear failed: {exc}"
+        write_json_atomic(path, {**req, "phase": "cleared", "cleared_at": time.time()})
+        wait(3.0)
+    msg = build_resume_message(orch_dir, manager, "上下文已按你的请求清空，这是自动恢复。")
+    try:
+        client.prompt_agent(manager, msg, verify=True)
+    except HerdrError as exc:
+        return "error", f"clear: resume prompt failed (will retry): {exc}"
+    path.unlink(missing_ok=True)
+    return "done", f"cleared and resumed {manager}"
+
+
+def cmd_request_clear(args: argparse.Namespace, client: HerdrClient) -> int:
+    orch_dir = resolve_orch_dir(args)
+    manager = args.manager or ("" if args.session else os.environ.get("HERDR_PANE_ID", ""))
+    if not manager:
+        print("Error: --manager is required outside a Herdr pane", file=sys.stderr)
+        return 2
+    try:
+        record = json.loads((orch_dir / "watcher.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        record = {}
+    pane = str(record.get("pane_id") or "")
+    if not pane or pane_watcher_state(client, pane, orch_dir) != "running":
+        print("Error: no running watcher executes clear requests; run `ensure-watcher` first", file=sys.stderr)
+        return 3
+    state_path = orch_dir / "STATE.md"
+    try:
+        age = time.time() - state_path.stat().st_mtime
+    except OSError:
+        age = float("inf")
+    if age > 600:
+        print(f"Warning: {state_path} was not updated in the last 10 minutes; update it before ending this turn.",
+              file=sys.stderr)
+    write_json_atomic(orch_dir / CLEAR_REQUEST, {"manager": manager, "requested_at": time.time(),
+                                                 "reason": args.reason, "phase": "requested"})
+    print(f"Clear requested for {manager}. End your turn now: the watcher will run /clear and send the resume prompt.")
+    return 0
+
+
+CODEX_1M_CATALOG = Path("~/.codex/model_catalog_1m.json").expanduser()
+
+# Known startup dialogs that block a freshly started agent: (screen pattern, keys, description).
+# Only dialogs that merely confirm the worker may operate in its own working directory or skip an
+# update are answered automatically; anything else is reported for the Manager/user to decide.
+STARTUP_DIALOGS = [
+    (re.compile(r"Update available", re.I), ["esc"], "skipped CLI update prompt"),
+    (re.compile(r"Do you trust the files in this folder\?", re.I), ["enter"], "trusted folder for this session"),
+    (re.compile(r"Trust and continue", re.I), ["enter"], "trusted folder"),
+    (re.compile(r"hooks? needs? review", re.I), ["esc"], "closed hook review (hooks stay inactive)"),
+]
+
+
+def build_agent_args(kind: str, model: str, effort: str, context: str, permissions: str) -> tuple[list[str], list[str]]:
+    """Map neutral worker settings to each agent CLI's flags. Returns (args, notes)."""
+    args: list[str] = []
+    notes: list[str] = []
+    if kind == "copilot":
+        args += ["--model", model] if model else []
+        args += ["--reasoning-effort", effort] if effort else []
+        args += ["--context", "long_context"] if context == "long" else []
+        args += ["--allow-all"] if permissions == "full" else []
+    elif kind == "codex":
+        args += ["-m", model] if model else []
+        args += ["-c", f"model_reasoning_effort={effort}"] if effort else []
+        if context == "long":
+            if CODEX_1M_CATALOG.is_file():
+                args += ["-c", f"model_catalog_json={CODEX_1M_CATALOG}"]
+            args += ["-c", "model_context_window=1000000"]
+        if permissions == "full":
+            args += ["--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"]
+    elif kind == "claude":
+        args += ["--model", model] if model else []
+        args += ["--effort", effort] if effort else []
+        if context == "long":
+            notes.append("claude: context size follows the model (choose a 1M-context model); --context ignored")
+        args += ["--dangerously-skip-permissions"] if permissions == "full" else []
+    return args, notes
+
+
+def cmd_spawn_worker(args: argparse.Namespace, client: HerdrClient) -> int:
+    if args.machine:
+        print("Error: spawn-worker does not support --machine", file=sys.stderr)
+        return 2
+    workspace = args.workspace or ("" if args.session else os.environ.get("HERDR_WORKSPACE_ID", ""))
+    if not workspace:
+        print("Error: --workspace is required outside a Herdr pane", file=sys.stderr)
+        return 2
+    cwd = str(Path(args.cwd).expanduser().resolve())
+    agent_args, notes = build_agent_args(args.kind, args.model, args.effort, args.context, args.permissions)
+    agent_args += shlex.split(args.agent_args)
+    summary = (f"{args.name}: {args.kind} model={args.model or 'default'} effort={args.effort or 'default'} "
+               f"context={args.context} permissions={args.permissions}")
+    for note in notes:
+        print(f"Note: {note}", file=sys.stderr)
+    if args.dry_run:
+        print(f"[dry-run] new tab '{args.name}' in {workspace} (cwd {cwd}): herdr agent start {args.name} "
+              f"--kind {args.kind} -- {shlex.join(agent_args)}")
+        return 0
+
+    try:
+        existing = client.get_agent(args.name)
+    except HerdrError:
+        existing = None
+    if existing is not None:
+        print(f"Worker {args.name} already exists in {existing.pane_id} ({existing.status}); not starting another")
+        return 0
+
+    pane_id = client.create_tab(workspace, cwd, args.name)
+    try:
+        client.start_agent(args.name, args.kind, pane_id, agent_args)
+    except HerdrError as exc:
+        if exc.code != "agent_not_ready":
+            try:
+                client.close_pane(pane_id)
+            except HerdrError:
+                pass
+            raise
+    handled: list[str] = []
+    deadline = time.monotonic() + args.start_timeout
+    while True:
+        try:
+            status = client.get_agent(args.name).status
+        except HerdrError:
+            status = "unknown"
+        if status in ("idle", "done"):
+            break
+        screen = client.read_agent(args.name, source="visible") if status == "blocked" else ""
+        dialog = next((d for d in STARTUP_DIALOGS if d[0].search(screen)), None) if screen else None
+        if dialog and not args.no_auto_dialogs and len(handled) < 6:
+            client.send_keys(args.name, *dialog[1])
+            handled.append(dialog[2])
+            time.sleep(2.0)
+            continue
+        if status == "blocked" or time.monotonic() >= deadline:
+            excerpt = " // ".join(extract_tail_excerpt(screen, status="blocked")) if screen else status
+            print(f"Error: {args.name} is not ready ({status}); inspect `herdr agent read {args.name} --source visible`: "
+                  f"{sanitize_for_agent_ui(excerpt)}", file=sys.stderr)
+            return 4
+        time.sleep(1.0)
+
+    orch_dir = resolve_orch_dir(args)
+    if orch_dir.is_dir():
+        path = orch_dir / "workers.json"
+        try:
+            workers = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            workers = {}
+        workers[args.name] = {"pane_id": pane_id, "kind": args.kind, "model": args.model, "effort": args.effort,
+                              "context": args.context, "permissions": args.permissions, "cwd": cwd,
+                              "created_at": time.time()}
+        write_json_atomic(path, workers)
+    extra = f" ({'; '.join(handled)})" if handled else ""
+    print(f"Started worker {summary} in tab pane {pane_id}{extra}")
     return 0
 
 
@@ -1295,6 +1757,8 @@ def cmd_watch(args: argparse.Namespace, client: HerdrClient) -> int:
     pending_ack: dict[tuple[str, float | None], WatchEvent] = {}
     gate = NotifyGate()
     last_notify_reason = ""
+    last_clear_msg = ""
+    wakeups_since_clear = 0
     if not args.quiet:
         scope = ",".join(workers) if workers else f"workspace={workspace or 'all'}"
         print(f"[orch-watch] watching ({scope}) every {args.interval}s | notify={args.notify or 'stdout-only'} | stall={args.stall_sec}s",
@@ -1337,13 +1801,29 @@ def cmd_watch(args: argparse.Namespace, client: HerdrClient) -> int:
 
         if deadline is not None and time.monotonic() >= deadline:
             return 124
-        if args.notify and pending_notify:
+        clear_pending = False
+        if args.notify and task_features:
+            clear_state, clear_msg = process_clear_request(client, orch_dir, stop_event.wait)
+            if clear_msg and clear_msg != last_clear_msg and not args.quiet:
+                print(f"[orch-watch] {clear_msg}", file=sys.stderr, flush=True)
+            last_clear_msg = clear_msg
+            if clear_state == "done":
+                wakeups_since_clear = 0
+            clear_pending = clear_state in ("waiting", "error")
+        if args.notify and pending_notify and not clear_pending:
+            budget_hit = args.clear_after > 0 and wakeups_since_clear + 1 >= args.clear_after
+            gate.hint = (
+                f"Context budget: {wakeups_since_clear + 1} wakeups since your last /clear. After updating STATE.md, "
+                f"run `{shlex.join(cli_parts() + ['request-clear', '--orch-dir', str(orch_dir), '--manager', args.notify])}` "
+                f"as the LAST step of this turn; the watcher will /clear and resume you."
+            ) if budget_hit else ""
             delivered, reason = try_notify_manager(client, args.notify, pending_notify, state_path, gate)
             if reason and reason != last_notify_reason and not args.quiet:
                 print(f"[orch-watch] notify {args.notify}: {reason}", file=sys.stderr, flush=True)
             if reason:
                 last_notify_reason = reason
             if delivered:
+                wakeups_since_clear += 1
                 confirmed = list(gate.confirmed_events)
                 if task_features:
                     ack_task_events(orch_dir, confirmed)
@@ -1436,6 +1916,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--no-log", action="store_true", help="Disable writing events.log.")
     p_watch.add_argument("--json", action="store_true", help="Print events as JSON lines on stdout.")
     p_watch.add_argument("--quiet", action="store_true", help="Suppress stderr status messages.")
+    p_watch.add_argument("--clear-after", type=int, default=8,
+                         help="After N delivered wakeups since the last /clear, ask the Manager to request-clear (0 disables; default 8).")
+
+    # request-clear
+    p_rc = sub.add_parser(
+        "request-clear",
+        help="Manager asks the watcher to /clear it and send the resume prompt once its current turn ends.",
+    )
+    p_rc.add_argument("--manager", default="", help="Manager agent name or pane ID (default: $HERDR_PANE_ID).")
+    p_rc.add_argument("--orch-dir", default=".orch", help="Orchestration directory (default: .orch).")
+    p_rc.add_argument("--reason", default="", help="Optional short reason, recorded in the request.")
+
+    # spawn-worker
+    p_sw = sub.add_parser(
+        "spawn-worker",
+        help="Create a worker agent in its own background tab with explicit model / effort / context / permissions.",
+    )
+    p_sw.add_argument("name", help="Unique worker agent name (also the tab label).")
+    p_sw.add_argument("--kind", required=True, choices=("copilot", "codex", "claude"), help="Agent CLI to start.")
+    p_sw.add_argument("--model", default="", help="Model ID (agent default if omitted).")
+    p_sw.add_argument("--effort", default="high", help="Reasoning effort, e.g. low|medium|high|xhigh|max (default: high; '' = agent default).")
+    p_sw.add_argument("--context", choices=("default", "long"), default="long", help="Context window: long = ~1M where supported (default: long).")
+    p_sw.add_argument("--permissions", choices=("full", "ask"), default="full",
+                      help="full = no approval prompts (default); ask = agent asks, so the worker will BLOCK on tool use.")
+    p_sw.add_argument("--cwd", default=".", help="Working directory for the worker (default: current directory).")
+    p_sw.add_argument("--workspace", default="", help="Workspace ID (default: $HERDR_WORKSPACE_ID).")
+    p_sw.add_argument("--orch-dir", default=".orch", help="Orchestration directory for workers.json (default: .orch).")
+    p_sw.add_argument("--start-timeout", type=float, default=90.0, help="Seconds to wait until the agent is ready (default: 90).")
+    p_sw.add_argument("--no-auto-dialogs", action="store_true", help="Do not answer known startup dialogs (folder trust, update prompt).")
+    p_sw.add_argument("--dry-run", action="store_true", help="Print the planned tab and agent command only.")
+    p_sw.add_argument("--agent-args", default="", help="Extra native agent args as one shell-quoted string.")
+
+    # ensure-watcher
+    p_ens = sub.add_parser(
+        "ensure-watcher",
+        help="Idempotently start the watcher daemon in its own background tab (no-op if already running).",
+    )
+    p_ens.add_argument("--manager", default="", help="Manager agent name or pane ID to notify (default: $HERDR_PANE_ID).")
+    p_ens.add_argument("--orch-dir", default=".orch", help="Orchestration directory (default: .orch).")
+    p_ens.add_argument("--start-timeout", type=float, default=10.0, help="Seconds to wait for the watcher to start (default: 10).")
+    p_ens.add_argument("--dry-run", action="store_true", help="Print the planned action without changing panes.")
+    p_ens.add_argument("watch_args", nargs=argparse.REMAINDER, help="Extra `watch` options after `--` (e.g. -- --stall-sec 900).")
 
     return p
 
@@ -1462,6 +1984,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_resume(args, client)
         if args.command == "watch":
             return cmd_watch(args, client)
+        if args.command == "ensure-watcher":
+            return cmd_ensure_watcher(args, client)
+        if args.command == "request-clear":
+            return cmd_request_clear(args, client)
+        if args.command == "spawn-worker":
+            return cmd_spawn_worker(args, client)
     except HerdrError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return exc.returncode or 1

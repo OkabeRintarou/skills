@@ -8,6 +8,8 @@ description: "Stateless multi-pane Manager orchestration workflow for Herdr + Co
 Keep the Manager pane lightweight, stateless, and safe to `/clear` at any time.
 Durable task state lives in `.orch/STATE.md`, `.orch/tasks.json`, and `.orch/reports/`.
 
+**On load:** if `.orch/STATE.md` already exists you are resuming (e.g. after `/clear`) — do step 7 immediately, without asking the user to run anything.
+
 ## Locating the Helper CLI (`herdr-orch-watch`)
 
 Resolve the helper command in this order (do **not** assume `scripts/` exists under `$PWD`):
@@ -24,6 +26,24 @@ In the examples below, `herdr-orch-watch` refers to whichever of (1) or (2) is a
 4. **Minimal inspection**: Never read full pane scrollback. Inspect status via `herdr-orch-watch status` (or `herdr agent read <worker> --source recent-unwrapped --lines 15`), read the 30-line report, and check diffs with `rtk git diff --stat` first.
 5. **Model tiering**: Use a heavy model only for initial planning/OpenSpec or tricky reviews. Run the recurring Manager dispatch/accept loop on a lightweight model and `/clear` after each batch (or ~60K context).
 
+## Pane Layout: One Pane per Tab
+
+Never split panes (`herdr pane split`): a screen cannot fit many agents side by side. Every pane — Manager, each worker, and the watcher — lives alone in its own Herdr tab in the Manager's workspace. Create workers with `spawn-worker` (own background tab, focus stays on the Manager):
+```bash
+herdr-orch-watch spawn-worker worker-1 --kind codex   --model gpt-6.2-sol     --effort high --context long
+herdr-orch-watch spawn-worker worker-2 --kind copilot --model gemini-4-carbon --effort high --context long
+herdr-orch-watch spawn-worker worker-3 --kind claude  --model opus            --effort max
+```
+Defaults: `--effort high --context long --permissions full`. It maps these to each CLI's own flags, answers only known startup dialogs (folder trust, update prompt), records the worker in `.orch/workers.json`, and is idempotent (an existing worker name is left alone). Copy each worker's name, pane ID, model and effort into the `STATE.md` Panes table.
+
+Choose per task — explicitly, never by accident:
+- **User choices win:** any agent kind, model, effort, context size, or permission mode the user names in chat (e.g. "reviewers use carbon, think high, 1M context") MUST be passed to `spawn-worker` verbatim as `--kind/--model/--effort/--context/--permissions`. Map nicknames to exact IDs (`carbon` → `gemini-4-carbon`, `gpt 6.2 sol` → `gpt-6.2-sol`); if unsure of the ID, ask rather than guess. Write these choices to `STATE.md` → Active Decisions immediately so they survive `/clear` and apply to workers created later.
+- Only when the user specified nothing, choose by task:
+  - **Effort:** `high` for normal coding/review; `xhigh`/`max` for architecture, hard debugging, or final review; `medium` for mechanical edits, formatting, or log triage.
+  - **Context:** `long` (~1M) for large codebases, long-running workers, or reviews across many files; `default` for short, focused tasks.
+  - **Permissions:** keep `full` so workers do not stop on every tool approval. Use `ask` only when the user wants to approve actions; those workers will go `BLOCKED` on each tool call and you must relay the question to the user.
+- If `spawn-worker` exits 4, a startup dialog it does not recognise is open: read it with `herdr agent read <name> --source visible` and ask the user.
+
 ## Workflow
 
 ### 1. Initialize (once per project/initiative)
@@ -32,12 +52,14 @@ herdr-orch-watch init --goal "<one-line goal>"
 ```
 Fill in `.orch/STATE.md` (see `references/state-template.md`) with planned panes, task board, active constraints, watcher pane, and `Next Action`. Use a Manager name or `$HERDR_PANE_ID` as the target; `herdr agent rename` can give an unnamed pane a stable name.
 
-### 2. Start the Watcher
-Start one continuous watcher in a separate shell pane **before** dispatching. Record its pane and status in `STATE.md` so a resumed Manager can check it before starting another:
+### 2. Start the Watcher (Manager does this itself)
+Before dispatching, run this from the Manager pane — no user action is needed:
 ```bash
-herdr-orch-watch watch --manager <manager_name_or_pane> --notify <manager_name_or_pane>
+herdr-orch-watch ensure-watcher
 ```
-The watcher records assignments in `.orch/tasks.json` and will also pick up a tracked task that finished before its first poll. For a bounded one-shot wait, use `watch --once --workers worker-be,worker-fe --timeout-sec 600`; a timeout exits 124 and leaves undelivered tasks available to the next watcher.
+It is idempotent: it opens a background tab labelled `orch-watcher` in the Manager's workspace (focus unchanged), starts `watch --manager <self> --notify <self>` there, confirms it runs, and records the pane in `.orch/watcher.json`. If the recorded watcher is still running it does nothing; if it exited it restarts in the same tab; if the tab was closed it creates a new one; an already-running watcher for the same `.orch` elsewhere in the workspace is adopted instead of duplicated. Outside the Manager pane pass `--manager <name_or_pane>`; extra watch options go after `--` (e.g. `-- --stall-sec 900`). Run it again on every resume.
+
+The watcher records assignments in `.orch/tasks.json` and will also pick up a tracked task that finished before its first poll. For a bounded one-shot wait instead of the daemon, use `watch --once --workers worker-be,worker-fe --timeout-sec 600`; a timeout exits 124 and leaves undelivered tasks available to the next watcher.
 
 ### 3. Dispatch a Task to a Worker
 Prefer the helper so the worker always gets the report contract automatically:
@@ -60,23 +82,31 @@ When woken by the watcher (or user):
 4. Dispatch the next unblocked task.
 For `BLOCKED`, inspect the visible worker dialog before sending input and ask the user when human approval is needed. For `STALLED`, inspect recent visible output and decide whether to wait or intervene. For `EXITED`, check its report and task state before re-dispatching; a closed pane is not a completion.
 
-### 6. Handoff Before `/clear`
-Before running `/clear` (recommended after every completed batch or when context exceeds ~60K tokens):
-1. Ensure `.orch/STATE.md` is <= 100 lines and accurately reflects all running/completed/pending tasks, live pane IDs/names, active decisions, and exact `Next Action`.
-2. Tell the user it is safe to run `/clear`.
+### 6. Manage Your Own Context (`request-clear`)
+You cannot see your token usage, so clear proactively — no user action is needed:
+- Request a clear after each completed batch, after reading large outputs, or when the watcher's wakeup says `Context budget: …` (it counts wakeups since your last clear; default 8, `watch --clear-after N`).
+- Procedure, as the LAST steps of a turn:
+  1. Make `.orch/STATE.md` (<= 100 lines) fully current: running/completed/pending tasks, live pane IDs/names, active decisions (including any constraint the user gave only in chat), exact `Next Action`.
+  2. Run `herdr-orch-watch request-clear` and end the turn immediately.
+- The watcher waits for your turn to end, sends `/clear`, then sends the resume prompt (step 7). Wakeups are held meanwhile and delivered afterwards.
 
 ### 7. Resume After `/clear`
-On a fresh Manager session, send only:
-> 读取 `.orch/STATE.md`，核对 watcher pane 是否仍在运行，运行 `herdr-orch-watch status` 核对各 worker 状态，如有新报告仅读取对应 `.orch/reports/<task_id>.md`，然后按 Next Action 继续推进。
+The user does not need to run any CLI. Resuming happens in either of two ways:
+- The user types `/orch-manager 继续` in Copilot/Claude (in Codex, any message such as "orch-manager 继续" that mentions the skill or `.orch/STATE.md`) in the cleared Manager pane, or
+- nothing at all: the watcher's next wakeup digest is self-contained and tells a context-less Manager to read `STATE.md` first.
 
-Or trigger it from another pane:
-```bash
-herdr-orch-watch resume <manager_name_or_pane>
-```
+The Manager then does, by itself:
+1. Read `.orch/STATE.md`.
+2. `herdr-orch-watch ensure-watcher` (idempotent; restarts the watcher tab only if it is gone).
+3. `herdr-orch-watch status`; read only new `.orch/reports/<task_id>.md`.
+4. Continue from `Next Action`.
+
+`herdr-orch-watch resume <manager>` remains available for scripts or another pane that want to kick a cleared Manager; it is optional.
 
 ## Guardrails
 
 - Keep `.orch/STATE.md` under 100 lines; move historical details to `.orch/reports/`.
+- Never `herdr pane split`; one pane per tab (see Pane Layout).
 - Never send input to a `blocked` worker without inspecting its prompt (`herdr agent read <worker> --source visible`) and confirming with the user when an approval/question requires human judgment.
 - Do not pull raw test logs into Manager context; rely on RTK-compressed summaries and worker reports.
 - For `--machine`, use an absolute `--orch-dir`. Task tracking, report scans, and the default event log require that directory to be mounted on the watcher's local filesystem; otherwise the helper falls back to pane status transitions. The helper never creates remote directories.

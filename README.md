@@ -27,7 +27,7 @@
 
 | Skill | 说明 | 暴露的 CLI |
 | --- | --- | --- |
-| `orch-manager` | 基于 Herdr 的多 Pane Manager 工作流（`.orch/STATE.md` + `.orch/tasks.json` 任务跟踪 + 30 行 Worker 报告 + 0-token watcher） | `herdr-orch-watch` (`init`, `status`, `dispatch`, `resume`, `watch`) |
+| `orch-manager` | 基于 Herdr 的多 Pane Manager 工作流（`.orch/STATE.md` + `.orch/tasks.json` 任务跟踪 + 30 行 Worker 报告 + 0-token watcher） | `herdr-orch-watch` (`init`, `ensure-watcher`, `spawn-worker`, `status`, `dispatch`, `request-clear`, `resume`, `watch`) |
 
 ## 安装与卸载
 

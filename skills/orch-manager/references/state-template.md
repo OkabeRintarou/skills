@@ -8,17 +8,18 @@
 - Updated: <UPDATED>
 
 ## Panes
-| Name | Pane ID | Role | Model | Worktree / Branch | Status | Current Task |
+| Name | Pane ID | Role | Kind / Model / Effort / Context | Worktree / Branch | Status | Current Task |
 | --- | --- | --- | --- | --- | --- | --- |
-| manager | - | orchestrator | light | main | active | - |
+| manager | - | orchestrator | - | main | active | - |
 | watcher | - | watcher | - | main | stopped | - |
-| worker-1 | - | implementer | heavy | - | idle | - |
+| worker-1 | - | implementer | codex / gpt-6.2-sol / high / long | - | idle | - |
 
 ## Task Board
 - [ ] T-01: <concise task title> (owner: -, depends: -)
 
 ## Active Decisions & Constraints
+- Worker settings requested by the user: <e.g. reviewers = copilot gemini-4-carbon, effort high, context long; or "none">
 - <Keep only 3-5 currently active rules/gotchas; remove outdated ones.>
 
 ## Next Action
-1. Check the watcher pane, then start it if needed; dispatch T-01 via `<CLI> dispatch`.
+1. Run `<CLI> ensure-watcher` (idempotent), then dispatch T-01 via `<CLI> dispatch`.

@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import signal
 import shutil
 import subprocess
@@ -67,6 +68,53 @@ class FakeHerdr:
         self.advance_on_prompt = False
         self.read_rows = 20
         self.prompt_commands: list[list[str]] = []
+        self.panes: dict[str, dict[str, Any]] = {}
+        self.tabs: list[list[str]] = []
+        self.runs: list[tuple[str, str]] = []
+        self.start_on_run = True
+        self.started: list[list[str]] = []
+        self.keys: list[list[str]] = []
+        self.start_status = "idle"
+        self.start_error = ""
+        self.closed: list[str] = []
+
+    def _pane_cmd(self, cmd: Sequence[str], args: list[str]) -> subprocess.CompletedProcess[str]:
+        def ok(result: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": "p", "result": result}), "")
+        def missing(pid: str) -> subprocess.CompletedProcess[str]:
+            err = {"error": {"code": "pane_not_found", "message": f"pane {pid} not found"}}
+            return subprocess.CompletedProcess(cmd, 1, "", json.dumps(err))
+        if args[:2] == ["tab", "create"]:
+            self.tabs.append(args)
+            new = f"w1:p{len(self.tabs) + 10}"
+            self.panes[new] = {"workspace_id": "w1", "procs": []}
+            return ok({"tab": {"tab_id": f"w1:t{len(self.tabs) + 10}"}, "root_pane": {"pane_id": new}})
+        op = args[1]
+        if op == "list":
+            return ok({"panes": [{"pane_id": pid, **meta} for pid, meta in self.panes.items()]})
+        if op == "process-info":
+            pid = args[args.index("--pane") + 1]
+            if pid not in self.panes:
+                return missing(pid)
+            procs = self.panes[pid].get("procs", [])
+            return ok({"process_info": {"pane_id": pid, "shell_pid": 100,
+                                        "foreground_process_group_id": 200 if procs else 100,
+                                        "foreground_processes": procs}})
+        if op == "run":
+            pid, command = args[2], args[3]
+            if pid not in self.panes:
+                return missing(pid)
+            self.runs.append((pid, command))
+            if self.start_on_run:
+                self.panes[pid]["procs"] = [{"argv": shlex.split(command), "cwd": "/"}]
+            return ok({"type": "ok"})
+        if op == "rename":
+            return ok({"pane": {"pane_id": args[2], "label": args[3]}})
+        if op == "close":
+            self.closed.append(args[2])
+            self.panes.pop(args[2], None)
+            return ok({"type": "ok"})
+        return subprocess.CompletedProcess(cmd, 2, "", f"unexpected cmd: {cmd}")
 
     def runner(self, cmd: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
         # Strip leading binary and optional --session/--machine
@@ -110,7 +158,310 @@ class FakeHerdr:
                     agent["agent_status"] = "working"
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": "4", "result": {"type": "ok"}}), "")
 
+        if args[:2] == ["agent", "start"]:
+            self.started.append(args)
+            if self.start_error:
+                return subprocess.CompletedProcess(cmd, 1, "", json.dumps({"error": {"code": self.start_error, "message": "x"}}))
+            name, pane = args[2], args[args.index("--pane") + 1]
+            self.agents.append(make_agent(pane, name=name, status=self.start_status))
+            if self.start_status == "blocked":
+                return subprocess.CompletedProcess(cmd, 1, "", json.dumps({"error": {"code": "agent_not_ready", "message": "blocked"}}))
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"type": "ok"}}), "")
+
+        if args[:2] == ["agent", "send-keys"]:
+            self.keys.append(args[2:])
+            agent = next(a for a in self.agents if a.get("name") == args[2])
+            agent["agent_status"] = "idle"
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"type": "ok"}}), "")
+
+        if args[:1] in (["pane"], ["tab"]):
+            return self._pane_cmd(cmd, args)
+
         return subprocess.CompletedProcess(cmd, 2, "", f"unexpected cmd: {cmd}")
+
+
+class EnsureWatcherTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="orch-ensure-test-"))
+        self.orch_dir = (self.tmp / ".orch").resolve()
+        self.fake = FakeHerdr()
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="working")]
+        self.fake.panes = {"w1:p1": {"workspace_id": "w1", "procs": [{"argv": ["copilot"], "cwd": "/"}]}}
+        self.client = mod.HerdrClient(runner=self.fake.runner)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def ensure(self, *extra: str) -> int:
+        args = mod.build_parser().parse_args(["ensure-watcher", "--orch-dir", str(self.orch_dir), "--manager", "manager",
+                                              "--start-timeout", "1", *extra])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return mod.cmd_ensure_watcher(args, self.client)
+
+    def recorded_pane(self) -> str:
+        return json.loads((self.orch_dir / "watcher.json").read_text(encoding="utf-8"))["pane_id"]
+
+    def test_starts_watcher_in_own_tab_then_is_idempotent(self) -> None:
+        self.assertEqual(self.ensure("--", "--stall-sec", "900"), 0)
+        self.assertEqual(len(self.fake.tabs), 1)
+        tab = self.fake.tabs[0]
+        self.assertEqual(tab[tab.index("--workspace") + 1], "w1")
+        self.assertEqual(tab[tab.index("--label") + 1], "orch-watcher")
+        self.assertIn("--no-focus", tab)
+        pane, command = self.fake.runs[0]
+        argv = shlex.split(command)
+        self.assertEqual(pane, self.recorded_pane())
+        self.assertIn("watch", argv)
+        self.assertEqual(argv[argv.index("--orch-dir") + 1], str(self.orch_dir))
+        self.assertEqual(argv[argv.index("--notify") + 1], "manager")
+        self.assertEqual(argv[-2:], ["--stall-sec", "900"])
+
+        self.assertEqual(self.ensure(), 0)
+        self.assertEqual((len(self.fake.tabs), len(self.fake.runs)), (1, 1))
+
+    def test_restarts_in_idle_recorded_pane_and_replaces_gone_pane(self) -> None:
+        self.assertEqual(self.ensure(), 0)
+        pane = self.recorded_pane()
+        self.fake.panes[pane]["procs"] = []  # watcher exited, shell idle
+        self.assertEqual(self.ensure(), 0)
+        self.assertEqual(len(self.fake.tabs), 1)
+        self.assertEqual([p for p, _ in self.fake.runs], [pane, pane])
+
+        del self.fake.panes[pane]  # pane closed
+        self.assertEqual(self.ensure(), 0)
+        self.assertEqual(len(self.fake.tabs), 2)
+        self.assertNotEqual(self.recorded_pane(), pane)
+
+    def test_does_not_hijack_busy_pane_and_adopts_existing_watcher(self) -> None:
+        self.assertEqual(self.ensure(), 0)
+        pane = self.recorded_pane()
+        self.fake.panes[pane]["procs"] = [{"argv": ["vim"], "cwd": "/"}]
+        self.fake.panes["w1:p50"] = {"workspace_id": "w1", "procs": [{
+            "argv": ["herdr-orch-watch", "watch", "--orch-dir", ".orch", "--notify", "manager"],
+            "cwd": str(self.tmp)}]}
+        self.assertEqual(self.ensure(), 0)
+        self.assertEqual(self.recorded_pane(), "w1:p50")
+        self.assertEqual((len(self.fake.tabs), len(self.fake.runs)), (1, 1))
+
+    def test_reports_failure_when_watcher_does_not_start(self) -> None:
+        self.fake.start_on_run = False
+        self.assertEqual(self.ensure(), 5)
+        self.assertFalse((self.orch_dir / "watcher.json").exists())
+
+
+COPILOT_APPROVAL_DIALOG = """ ● Verify hello.txt content and byte count
+ ! Set and verify exact two-byte contents · awaiting approval
+╭──────────────────────────────────────────────╮
+│ Set and verify exact two-byte contents        │
+│ ──────────────────────────────────────────── │
+│ ╭──────────────────────────────────────────╮ │
+│ │ truncate -s 2 hello.txt && test -s hello.txt │ │
+│ ╰──────────────────────────────────────────╯ │
+│                                              │
+│ Do you want to run this command?             │
+│                                              │
+│ ❯ 1. Yes                                     │
+│   2. No, and tell Copilot what to do differently (Esc to stop) │
+│                                              │
+│ ↑/↓ to navigate · enter to select · esc to cancel │
+╰──────────────────────────────────────────────╯
+"""
+# Phrases Herdr's copilot/codex/claude manifests match anywhere in recent output.
+HERDR_TRIGGERS = ["esc to cancel", "esc cancel", "esc again to cancel", "esc interrupt", "enter to select",
+                  "[y/n]", "yes (y)", "do you want to", "would you like to", "waiting for permission",
+                  "bash command", "bash(", "tab to amend", "ctrl+e to explain"]
+
+
+class ManagerWakeupSafetyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="orch-wake-test-"))
+        self.fake = FakeHerdr()
+        self.client = mod.HerdrClient(runner=self.fake.runner)
+        self.state = self.tmp / "STATE.md"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def blocked_event(self) -> Any:
+        tail = mod.extract_tail_excerpt(COPILOT_APPROVAL_DIALOG, status="blocked")
+        return mod.WatchEvent("", "blocked", "worker", "w1:p3", "working", "blocked", tail_excerpt=tail)
+
+    def test_blocked_digest_shows_question_without_herdr_trigger_phrases(self) -> None:
+        digest = mod.format_event_digest([self.blocked_event()], self.state)
+        self.assertIn("truncate -s 2 hello.txt", digest)
+        self.assertIn("run this command?", digest)
+        for phrase in HERDR_TRIGGERS:
+            self.assertNotIn(phrase, digest.lower(), msg=phrase)
+
+    def test_stale_working_manager_gets_wakeup_and_confirms_on_screen_change(self) -> None:
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="working", state_change_seq=5)]
+        idle_screen = "● Approved the command.\n~/repo  Session: 1 AIC used\n────\n❯\n────\n ← open sidebar · Interactive"
+        self.fake.reads["manager"] = idle_screen
+        gate = mod.NotifyGate()
+        pending = [self.blocked_event()]
+        self.assertFalse(mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0)[0])
+        self.assertEqual(self.fake.prompts, [])
+        ok, reason = mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=25.0)
+        self.assertFalse(ok)
+        self.assertIn("stale", reason)
+        self.assertEqual(len(self.fake.prompts), 1)
+
+        # Herdr keeps saying working with the same seq; a changed screen confirms delivery.
+        self.fake.reads["manager"] = idle_screen.replace("~/repo", "● Reading STATE.md\n~/repo")
+        self.assertTrue(mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=27.0)[0])
+        self.assertEqual(pending, [])
+
+    def test_prose_mentioning_working_does_not_block_override(self) -> None:
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="working")]
+        self.fake.reads["manager"] = ("● worker-hello is working on T-01; waiting for the watcher.\n"
+                                      "~/repo\n────\n❯\n────\n ← open sidebar · Interactive")
+        gate = mod.NotifyGate()
+        pending = [self.blocked_event()]
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0)
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=25.0)
+        self.assertEqual(len(self.fake.prompts), 1)
+
+    def test_really_working_manager_is_not_interrupted(self) -> None:
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="working")]
+        self.fake.reads["manager"] = "● Running tests\n◉ Working · 4.0 KiB ctrl+c interrupt"
+        gate = mod.NotifyGate()
+        pending = [self.blocked_event()]
+        for ts in (0.0, 30.0, 60.0):
+            self.assertFalse(mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=ts)[0])
+        self.assertEqual(self.fake.prompts, [])
+
+
+class SpawnWorkerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="orch-spawn-test-"))
+        self.orch_dir = self.tmp / ".orch"
+        self.orch_dir.mkdir()
+        self.fake = FakeHerdr()
+        self.client = mod.HerdrClient(runner=self.fake.runner)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def spawn(self, *argv: str) -> int:
+        args = mod.build_parser().parse_args(["spawn-worker", *argv, "--workspace", "w1", "--cwd", str(self.tmp),
+                                              "--orch-dir", str(self.orch_dir), "--start-timeout", "1"])
+        with mock.patch.object(mod.time, "sleep"), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return mod.cmd_spawn_worker(args, self.client)
+
+    def test_agent_flags_for_effort_context_and_permissions(self) -> None:
+        copilot, _ = mod.build_agent_args("copilot", "gemini-4-carbon", "high", "long", "full")
+        self.assertEqual(copilot, ["--model", "gemini-4-carbon", "--reasoning-effort", "high",
+                                   "--context", "long_context", "--allow-all"])
+        codex, _ = mod.build_agent_args("codex", "gpt-6.2-sol", "xhigh", "long", "full")
+        self.assertIn("model_reasoning_effort=xhigh", codex)
+        self.assertIn("model_context_window=1000000", codex)
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", codex)
+        claude, notes = mod.build_agent_args("claude", "opus", "max", "long", "ask")
+        self.assertEqual(claude, ["--model", "opus", "--effort", "max"])
+        self.assertTrue(notes)
+
+    def test_spawns_in_own_tab_accepts_trust_dialog_and_is_idempotent(self) -> None:
+        self.fake.start_status = "blocked"
+        self.fake.reads["worker-1"] = "│ Do you trust the files in this folder? │\n│ ❯ 1. Yes │\n│ esc to cancel │"
+        self.assertEqual(self.spawn("worker-1", "--kind", "copilot", "--model", "gemini-4-carbon"), 0)
+        tab = self.fake.tabs[0]
+        self.assertEqual(tab[tab.index("--label") + 1], "worker-1")
+        start = self.fake.started[0]
+        self.assertIn("--allow-all", start)
+        self.assertEqual(self.fake.keys, [["worker-1", "enter"]])
+        self.assertEqual(json.loads((self.orch_dir / "workers.json").read_text())["worker-1"]["effort"], "high")
+
+        self.assertEqual(self.spawn("worker-1", "--kind", "copilot"), 0)
+        self.assertEqual(len(self.fake.tabs), 1)
+
+    def test_unknown_startup_dialog_is_reported_not_answered(self) -> None:
+        self.fake.start_status = "blocked"
+        self.fake.reads["worker-2"] = "│ Allow this MCP server to access the network? │\n│ ❯ 1. Yes │"
+        self.assertEqual(self.spawn("worker-2", "--kind", "codex"), 4)
+        self.assertEqual(self.fake.keys, [])
+
+    def test_failed_agent_start_closes_the_new_tab(self) -> None:
+        self.fake.start_error = "agent_kind_unavailable"
+        with self.assertRaises(mod.HerdrError):
+            self.spawn("worker-3", "--kind", "claude")
+        self.assertEqual(self.fake.closed, ["w1:p11"])  # the pane of the tab just created
+
+
+class SelfClearTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="orch-clear-test-"))
+        self.orch_dir = (self.tmp / ".orch").resolve()
+        self.orch_dir.mkdir(parents=True)
+        self.fake = FakeHerdr()
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="working")]
+        self.client = mod.HerdrClient(runner=self.fake.runner)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_request(self, **extra: Any) -> Path:
+        path = self.orch_dir / mod.CLEAR_REQUEST
+        path.write_text(json.dumps({"manager": "manager", "requested_at": time.time() - 10, **extra}), encoding="utf-8")
+        return path
+
+    def test_request_clear_requires_running_watcher(self) -> None:
+        args = mod.build_parser().parse_args(["request-clear", "--orch-dir", str(self.orch_dir), "--manager", "manager"])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mod.cmd_request_clear(args, self.client), 3)
+            self.fake.panes["w1:p9"] = {"workspace_id": "w1", "procs": [{
+                "argv": ["herdr-orch-watch", "watch", "--orch-dir", str(self.orch_dir), "--notify", "manager"], "cwd": "/"}]}
+            (self.orch_dir / "watcher.json").write_text(json.dumps({"pane_id": "w1:p9"}), encoding="utf-8")
+            self.assertEqual(mod.cmd_request_clear(args, self.client), 0)
+        self.assertEqual(json.loads((self.orch_dir / mod.CLEAR_REQUEST).read_text())["manager"], "manager")
+
+    def test_clear_waits_for_turn_end_then_clears_and_resumes(self) -> None:
+        path = self.write_request()
+        self.assertEqual(mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)[0], "waiting")
+        self.assertEqual(self.fake.prompts, [])
+
+        self.fake.agents[0]["agent_status"] = "idle"
+        self.assertEqual(mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)[0], "done")
+        self.assertEqual([t for t, _ in self.fake.prompts], ["manager", "manager"])
+        self.assertEqual(self.fake.prompts[0][1], "/clear")
+        self.assertIn(f"{(self.orch_dir / 'STATE.md').as_posix()}", self.fake.prompts[1][1])
+        self.assertIn("--wait", self.fake.prompt_commands[1])
+        self.assertFalse(path.exists())
+
+    def test_stuck_clear_request_expires_so_wakeups_resume(self) -> None:
+        path = self.orch_dir / mod.CLEAR_REQUEST
+        path.write_text(json.dumps({"manager": "manager", "requested_at": time.time() - mod.CLEAR_REQUEST_TTL - 1}),
+                        encoding="utf-8")
+        state, _ = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "error")
+        self.assertFalse(path.exists())
+        self.assertEqual(self.fake.prompts, [])
+
+    def test_failed_resume_is_retried_without_clearing_twice(self) -> None:
+        self.fake.agents[0]["agent_status"] = "idle"
+        path = self.write_request()
+        self.fake.prompt_error = {"code": "agent_prompt_stalled", "message": "no activity"}
+        self.assertEqual(mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)[0], "error")
+        self.assertNotEqual(json.loads(path.read_text()).get("phase"), "cleared")  # /clear itself failed
+
+        self.write_request(phase="cleared")
+        self.assertEqual(mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)[0], "error")
+        self.fake.prompt_error = None
+        self.assertEqual(mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)[0], "done")
+        self.assertEqual(len(self.fake.prompts), 1)
+        self.assertNotEqual(self.fake.prompts[0][1], "/clear")
+
+    def test_watch_adds_request_clear_hint_when_budget_reached(self) -> None:
+        self.fake.agents[0].update(agent_status="idle", state_change_seq=10)
+        self.fake.advance_on_prompt = True
+        event = mod.WatchEvent("", "completed", "worker", "w1:p2", "working", "done")
+        fake_watcher = mock.Mock()
+        fake_watcher.poll_once.side_effect = [[event]]
+        args = mod.build_parser().parse_args(["watch", "--orch-dir", str(self.orch_dir), "--once", "--notify", "manager",
+                                              "--clear-after", "1", "--timeout-sec", "2", "--quiet", "--no-log"])
+        with mock.patch.object(mod, "OrchWatcher", return_value=fake_watcher), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mod.cmd_watch(args, self.client), 0)
+        self.assertIn("request-clear", self.fake.prompts[0][1])
 
 
 class OrchWatchUnitTests(unittest.TestCase):
@@ -205,6 +556,8 @@ class OrchWatchUnitTests(unittest.TestCase):
         digest = mod.format_event_digest(events, self.orch_dir / "STATE.md")
         self.assertIn("COMPLETED worker-be", digest)
         self.assertIn("T-01.md", digest)
+        # Self-contained: a Manager cleared with /clear can resume from the wakeup alone.
+        self.assertIn(f"read {(self.orch_dir / 'STATE.md').as_posix()} first", digest)
         self.assertLessEqual(len(digest.splitlines()), 10)
 
     def test_blocked_and_stall_and_exit_events(self) -> None:
@@ -758,13 +1111,15 @@ class OrchWatchUnitTests(unittest.TestCase):
         self.assertTrue(summary.status_line.startswith("BLOCKED"))
         self.assertEqual(summary.headline, "Waiting for access")
 
-    def test_resume_forwards_session_and_orch_dir_but_not_machine(self) -> None:
+    def test_resume_in_pane_commands_omit_session_and_machine(self) -> None:
+        # The Manager's pane env already targets its session; --session would drop workspace scoping.
         parser = mod.build_parser()
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             args = parser.parse_args(["--session", "isolated", "resume", "manager", "--orch-dir", str(self.orch_dir), "--dry-run"])
             self.assertEqual(mod.cmd_resume(args, self.client), 0)
-        self.assertIn("--session isolated status --orch-dir", out.getvalue())
+        self.assertIn(f"status --orch-dir {self.orch_dir}", out.getvalue())
+        self.assertNotIn("--session", out.getvalue())
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             args = parser.parse_args(["--machine", "remote", "resume", "manager", "--orch-dir", str(self.orch_dir), "--dry-run"])
