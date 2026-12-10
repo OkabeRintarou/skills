@@ -29,6 +29,7 @@
 | --- | --- | --- |
 | `orch-manager` | 基于 Herdr 的多 Pane Manager 工作流（`.orch/STATE.md` + `.orch/tasks.json` 任务跟踪 + 30 行 Worker 报告 + 0-token watcher） | `herdr-orch-watch` (`init`, `ensure-watcher`, `spawn-worker`, `status`, `dispatch`, `request-clear`, `resume`, `watch`) |
 | `show-me` | 用 `/show-me` 主动调用，以终端图示或可通过 SSH 隧道打开的 HTML 视图解释当前话题 | `show-me-open` |
+| `factor-lab` | 基于 Herdr 从种子自主迭代单标的因子与择时策略，记录试验并以计入成本的滚动回测和独立审计筛选候选 | — |
 
 ## 安装与卸载
 
