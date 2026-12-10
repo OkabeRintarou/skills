@@ -1,0 +1,5 @@
+ ● Tool approval required                                                                                                                   ┃
+ Do you want to allow this command?                                                                                                        ┃
+ ❯ 1. Yes                                                                                                                                 ┃
+   2. No                                                                                                                                  ┃
+ enter to confirm · esc to cancel

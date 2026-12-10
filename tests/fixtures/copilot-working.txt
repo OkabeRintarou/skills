@@ -1,0 +1,9 @@
+ Generic review content                                                                                                                    ┃
+ ● Ran 2 commands                                                                                                                           ┃
+ ❯ Thought for 4s                                                                                                                           ┃
+ ◉ Wait for reviews or attention events · 33s                                                                                              ┃
+ ~/project [⎇ main%]                                                                                  Session: <AIC> AIC used
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ◎ Working · 7.2 KiB ctrl+c interrupt                                                                    Gemini 4 Neon · 983K context

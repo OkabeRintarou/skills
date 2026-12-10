@@ -1,0 +1,8 @@
+• Ran a safe read-only command
+  └ 2 files inspected
+
+• Working (12s • esc to interrupt)
+
+› Ask Codex to do anything
+  GPT-6-Sol high Fast · ~/project · Review
+  ← for agents · ? for shortcuts
