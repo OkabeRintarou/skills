@@ -887,6 +887,19 @@ class OrchWatchUnitTests(unittest.TestCase):
         self.fake.agents[0] = make_agent("w1:p2", name="worker", status="done", completion_seq=100)
         self.assertEqual(watcher.poll_once(now=2), [])
 
+    def test_freshly_started_worker_is_not_a_completion(self) -> None:
+        # Seen live: a spawned codex worker goes unknown -> done(seq=N) while starting up.
+        self.fake.agents = []
+        watcher = mod.OrchWatcher(self.client, self.orch_dir)
+        self.assertEqual(watcher.poll_once(now=0), [])
+        self.fake.agents = [make_agent("w1:p2", name="worker", status="unknown")]
+        self.assertEqual(watcher.poll_once(now=1), [])
+        self.fake.agents[0] = make_agent("w1:p2", name="worker", status="done", completion_seq=7)
+        self.assertEqual(watcher.poll_once(now=2), [])
+        # A real later turn still completes.
+        self.fake.agents[0] = make_agent("w1:p2", name="worker", status="done", completion_seq=8)
+        self.assertEqual([ev.kind for ev in watcher.poll_once(now=3)], ["completed"])
+
     def test_stall_ignores_in_body_timer_and_forces_final_probe(self) -> None:
         self.fake.agents = [make_agent("w1:p2", name="worker", status="working")]
         self.fake.reads["worker"] = "◉ Wait for review · 1s"

@@ -974,6 +974,8 @@ class OrchWatcher:
                     elif agent.status in ("idle", "done") and (
                         entry.saw_working or agent.completion_seq is not None
                         and agent.completion_seq != entry.last_completion_seq
+                        # unknown->done with a first seq is agent startup, not a finished turn
+                        and (prev.status != "unknown" or entry.last_completion_seq is not None)
                     ):
                         marker, report, tail = self._enrich_from_pane(agent)
                         events.append(WatchEvent(iso, "blocked" if marker and marker.kind == "BLOCKED" else "completed",
