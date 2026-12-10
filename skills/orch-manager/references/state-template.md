@@ -12,13 +12,13 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | manager | - | orchestrator | - | main | active | - |
 | watcher | - | watcher | - | main | stopped | - |
-| worker-1 | - | implementer | codex / gpt-6.2-sol / high / long | - | idle | - |
+| worker-1 | - | implementer | <kind> / <model-id> / high / long | - | idle | - |
 
 ## Task Board
 - [ ] T-01: <concise task title> (owner: -, depends: -)
 
 ## Active Decisions & Constraints
-- Worker settings requested by the user: <e.g. reviewers = copilot gemini-4-carbon, effort high, context long; or "none">
+- Worker settings requested by the user: <e.g. reviewers = <kind> <model-id>, effort high, context long; or "none">
 - <Keep only 3-5 currently active rules/gotchas; remove outdated ones.>
 
 ## Next Action

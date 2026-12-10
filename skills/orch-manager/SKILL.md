@@ -23,21 +23,21 @@ In the examples below, `herdr-orch-watch` refers to whichever of (1) or (2) is a
 1. **Externalized state**: `.orch/STATE.md` (max 100 lines) holds plans and decisions; `.orch/tasks.json` records dispatched task status. Never rely on chat history to remember panes or tasks.
 2. **Compressed worker handoffs**: Workers write a <= 30-line report to the absolute path supplied by `dispatch` and end their final assistant message with `DONE <task_id>` or `BLOCKED <task_id>: <reason>`.
 3. **Zero-token waiting**: Never `sleep` or poll worker panes in a loop inside the Manager conversation. Use `herdr-orch-watch watch` to wait at 0 LLM tokens and wake the Manager only on real state transitions.
-4. **Minimal inspection**: Never read full pane scrollback. Inspect status via `herdr-orch-watch status` (or `herdr agent read <worker> --source recent-unwrapped --lines 15`), read the 30-line report, and check diffs with `rtk git diff --stat` first.
+4. **Minimal inspection**: Never read full pane scrollback. Inspect status via `herdr-orch-watch status` (or `herdr agent read <worker> --source recent-unwrapped --lines 15`), read the 30-line report, and check diffs with `git diff --stat` first.
 5. **Model tiering**: Use a heavy model only for initial planning/OpenSpec or tricky reviews. Run the recurring Manager dispatch/accept loop on a lightweight model and `/clear` after each batch (or ~60K context).
 
 ## Pane Layout: One Pane per Tab
 
 Never split panes (`herdr pane split`): a screen cannot fit many agents side by side. Every pane — Manager, each worker, and the watcher — lives alone in its own Herdr tab in the Manager's workspace. Create workers with `spawn-worker` (own background tab, focus stays on the Manager):
 ```bash
-herdr-orch-watch spawn-worker worker-1 --kind codex   --model gpt-6.2-sol     --effort high --context long
-herdr-orch-watch spawn-worker worker-2 --kind copilot --model gemini-4-carbon --effort high --context long
-herdr-orch-watch spawn-worker worker-3 --kind claude  --model opus            --effort max
+herdr-orch-watch spawn-worker worker-1 --kind codex   --model <codex-model-id>   --effort high --context long
+herdr-orch-watch spawn-worker worker-2 --kind copilot --model <copilot-model-id> --effort high --context long
+herdr-orch-watch spawn-worker worker-3 --kind claude  --model <claude-model-id>  --effort max
 ```
-Defaults: `--effort high --context long --permissions full`. It maps these to each CLI's own flags, answers only known startup dialogs (folder trust, update prompt), records the worker in `.orch/workers.json`, and is idempotent (an existing worker name is left alone). Copy each worker's name, pane ID, model and effort into the `STATE.md` Panes table.
+Defaults: `--effort high --context long --permissions full`; `--model` defaults to the CLI's own configured model. It maps these to each CLI's own flags, answers only known startup dialogs (folder trust, update prompt), records the worker in `.orch/workers.json`, and is idempotent (an existing worker name is left alone). Copy each worker's name, pane ID, model and effort into the `STATE.md` Panes table. For Codex, if the built-in model catalog caps the context window below 1M, set `ORCH_CODEX_MODEL_CATALOG=<path to a model catalog JSON>` so `--context long` also passes it.
 
 Choose per task — explicitly, never by accident:
-- **User choices win:** any agent kind, model, effort, context size, or permission mode the user names in chat (e.g. "reviewers use carbon, think high, 1M context") MUST be passed to `spawn-worker` verbatim as `--kind/--model/--effort/--context/--permissions`. Map nicknames to exact IDs (`carbon` → `gemini-4-carbon`, `gpt 6.2 sol` → `gpt-6.2-sol`); if unsure of the ID, ask rather than guess. Write these choices to `STATE.md` → Active Decisions immediately so they survive `/clear` and apply to workers created later.
+- **User choices win:** any agent kind, model, effort, context size, or permission mode the user names in chat (e.g. "reviewers use <model>, think high, 1M context") MUST be passed to `spawn-worker` verbatim as `--kind/--model/--effort/--context/--permissions`. Map nicknames or partial names to the exact model ID that CLI accepts; if unsure of the ID, ask rather than guess. Write these choices to `STATE.md` → Active Decisions immediately so they survive `/clear` and apply to workers created later.
 - Only when the user specified nothing, choose by task:
   - **Effort:** `high` for normal coding/review; `xhigh`/`max` for architecture, hard debugging, or final review; `medium` for mechanical edits, formatting, or log triage.
   - **Context:** `long` (~1M) for large codebases, long-running workers, or reviews across many files; `default` for short, focused tasks.
@@ -77,7 +77,7 @@ Let the separate watcher wake the Manager; do not poll in chat. `dispatch` and `
 ### 5. Accept & Advance on Wakeup
 When woken by the watcher (or user):
 1. Read only the referenced `.orch/reports/<task_id>.md` (<= 30 lines).
-2. If verification is needed, run `rtk git diff --stat` (not raw multi-file diffs unless inspecting a specific hunk).
+2. If verification is needed, run `git diff --stat` (not raw multi-file diffs unless inspecting a specific hunk).
 3. Update `.orch/STATE.md`: mark `[x]` with commit hash + report path, prune obsolete constraints, update `Next Action`.
 4. Dispatch the next unblocked task.
 For `BLOCKED`, inspect the visible worker dialog before sending input and ask the user when human approval is needed. For `STALLED`, inspect recent visible output and decide whether to wait or intervene. For `EXITED`, check its report and task state before re-dispatching; a closed pane is not a completion.
@@ -108,6 +108,6 @@ The Manager then does, by itself:
 - Keep `.orch/STATE.md` under 100 lines; move historical details to `.orch/reports/`.
 - Never `herdr pane split`; one pane per tab (see Pane Layout).
 - Never send input to a `blocked` worker without inspecting its prompt (`herdr agent read <worker> --source visible`) and confirming with the user when an approval/question requires human judgment.
-- Do not pull raw test logs into Manager context; rely on RTK-compressed summaries and worker reports.
+- Do not pull raw test logs into Manager context; rely on concise summaries and worker reports.
 - For `--machine`, use an absolute `--orch-dir`. Task tracking, report scans, and the default event log require that directory to be mounted on the watcher's local filesystem; otherwise the helper falls back to pane status transitions. The helper never creates remote directories.
 - An untracked pane can finish an entire `idle → working → idle` turn between two polls without a detectable completion sequence. Use `dispatch` for reliable tracked waits.

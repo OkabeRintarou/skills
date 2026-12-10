@@ -1,4 +1,4 @@
-# Personal AI Agent Skills (`~/code/skills`)
+# Personal AI Agent Skills
 
 存放自用 AI Coding Agent（GitHub Copilot / Codex / Claude Code / Cursor）的通用 Skills。
 

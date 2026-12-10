@@ -350,13 +350,21 @@ class SpawnWorkerTests(unittest.TestCase):
             return mod.cmd_spawn_worker(args, self.client)
 
     def test_agent_flags_for_effort_context_and_permissions(self) -> None:
-        copilot, _ = mod.build_agent_args("copilot", "gemini-4-carbon", "high", "long", "full")
-        self.assertEqual(copilot, ["--model", "gemini-4-carbon", "--reasoning-effort", "high",
+        copilot, _ = mod.build_agent_args("copilot", "model-c", "high", "long", "full")
+        self.assertEqual(copilot, ["--model", "model-c", "--reasoning-effort", "high",
                                    "--context", "long_context", "--allow-all"])
-        codex, _ = mod.build_agent_args("codex", "gpt-6.2-sol", "xhigh", "long", "full")
+        with mock.patch.dict(os.environ):
+            os.environ.pop(mod.CODEX_CATALOG_ENV, None)
+            codex, _ = mod.build_agent_args("codex", "gpt-x", "xhigh", "long", "full")
         self.assertIn("model_reasoning_effort=xhigh", codex)
         self.assertIn("model_context_window=1000000", codex)
         self.assertIn("--dangerously-bypass-approvals-and-sandbox", codex)
+        self.assertFalse(any(a.startswith("model_catalog_json=") for a in codex))
+        catalog = self.tmp / "catalog.json"
+        catalog.write_text("{}", encoding="utf-8")
+        with mock.patch.dict(os.environ, {mod.CODEX_CATALOG_ENV: str(catalog)}):
+            codex, _ = mod.build_agent_args("codex", "gpt-x", "high", "long", "full")
+        self.assertIn(f"model_catalog_json={catalog}", codex)
         claude, notes = mod.build_agent_args("claude", "opus", "max", "long", "ask")
         self.assertEqual(claude, ["--model", "opus", "--effort", "max"])
         self.assertTrue(notes)
@@ -364,7 +372,7 @@ class SpawnWorkerTests(unittest.TestCase):
     def test_spawns_in_own_tab_accepts_trust_dialog_and_is_idempotent(self) -> None:
         self.fake.start_status = "blocked"
         self.fake.reads["worker-1"] = "│ Do you trust the files in this folder? │\n│ ❯ 1. Yes │\n│ esc to cancel │"
-        self.assertEqual(self.spawn("worker-1", "--kind", "copilot", "--model", "gemini-4-carbon"), 0)
+        self.assertEqual(self.spawn("worker-1", "--kind", "copilot", "--model", "model-c"), 0)
         tab = self.fake.tabs[0]
         self.assertEqual(tab[tab.index("--label") + 1], "worker-1")
         start = self.fake.started[0]
@@ -1045,10 +1053,11 @@ class OrchWatchUnitTests(unittest.TestCase):
         env = dict(os.environ, HOME=str(home))
         installer = str(REPO_ROOT / "install.sh")
         foreign = home / ".local/bin/herdr-orch-watch"
-        foreign.symlink_to("/tmp/foreign-herdr-watch")
+        foreign_target = str(self.tmp / "foreign-herdr-watch")
+        foreign.symlink_to(foreign_target)
         result = subprocess.run([installer, "./skills/orch-manager/"], env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(os.readlink(foreign), "/tmp/foreign-herdr-watch")
+        self.assertEqual(os.readlink(foreign), foreign_target)
         self.assertFalse((REPO_ROOT / "skills/orch-manager/orch-manager").exists())
         stale = home / ".local/bin/old-helper"
         stale.symlink_to(REPO_ROOT / "skills/orch-manager/scripts/removed.py")

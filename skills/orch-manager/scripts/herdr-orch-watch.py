@@ -1609,7 +1609,9 @@ def cmd_request_clear(args: argparse.Namespace, client: HerdrClient) -> int:
     return 0
 
 
-CODEX_1M_CATALOG = Path("~/.codex/model_catalog_1m.json").expanduser()
+# Optional: path to a Codex model catalog JSON that declares ~1M context windows. Codex's built-in
+# catalog may cap some models below 1M, so `--context long` also passes this file when set.
+CODEX_CATALOG_ENV = "ORCH_CODEX_MODEL_CATALOG"
 
 # Known startup dialogs that block a freshly started agent: (screen pattern, keys, description).
 # Only dialogs that merely confirm the worker may operate in its own working directory or skip an
@@ -1635,8 +1637,13 @@ def build_agent_args(kind: str, model: str, effort: str, context: str, permissio
         args += ["-m", model] if model else []
         args += ["-c", f"model_reasoning_effort={effort}"] if effort else []
         if context == "long":
-            if CODEX_1M_CATALOG.is_file():
-                args += ["-c", f"model_catalog_json={CODEX_1M_CATALOG}"]
+            catalog = os.environ.get(CODEX_CATALOG_ENV, "")
+            if catalog:
+                catalog_path = Path(catalog).expanduser()
+                if catalog_path.is_file():
+                    args += ["-c", f"model_catalog_json={catalog_path}"]
+                else:
+                    notes.append(f"codex: ${CODEX_CATALOG_ENV}={catalog} is not a file; ignored")
             args += ["-c", "model_context_window=1000000"]
         if permissions == "full":
             args += ["--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"]
