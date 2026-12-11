@@ -88,7 +88,7 @@ You cannot see your token usage, so clear proactively — no user action is need
 - Procedure, as the LAST steps of a turn:
   1. Make `.orch/STATE.md` (<= 100 lines) fully current: running/completed/pending tasks, live pane IDs/names, active decisions (including any constraint the user gave only in chat), exact `Next Action`.
   2. Run `herdr-orch-watch request-clear` and end the turn immediately.
-- The watcher waits for your turn to end, sends `/clear`, then sends the resume prompt (step 7). Wakeups are held meanwhile and delivered afterwards.
+- The watcher waits for your turn to end, sends `/clear`, then sends the resume prompt (step 7). If `STATE.md` (`## Panes`) or `--model` specifies a model/context that differs from the pane's CLI launch `--model`, the watcher relaunches the CLI in-place with updated flags (or sends `/model <id>`) so `/clear` never reverts to a stale launch model. To switch the Manager's live CLI `--model` without clearing history, run `herdr-orch-watch request-clear --relaunch-only --resume-session <session_id>`. Use `ensure-watcher --restart` after updating `herdr-orch-watch` to reload the daemon. Wakeups are held meanwhile and delivered afterwards.
 
 ### 7. Resume After `/clear`
 The user does not need to run any CLI. Resuming happens in either of two ways:

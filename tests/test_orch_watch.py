@@ -114,6 +114,13 @@ class FakeHerdr:
             self.closed.append(args[2])
             self.panes.pop(args[2], None)
             return ok({"type": "ok"})
+        if op == "send-keys":
+            pid = args[2]
+            if pid not in self.panes:
+                return missing(pid)
+            if "C-c" in args[3:]:
+                self.panes[pid]["procs"] = []
+            return ok({"type": "ok"})
         return subprocess.CompletedProcess(cmd, 2, "", f"unexpected cmd: {cmd}")
 
     def runner(self, cmd: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
@@ -151,11 +158,16 @@ class FakeHerdr:
             if self.prompt_error:
                 return subprocess.CompletedProcess(cmd, 1, "", json.dumps({"error": self.prompt_error}))
             self.prompts.append((target, text))
-            if self.advance_on_prompt:
-                agent = next((a for a in self.agents if a["pane_id"] == target or a.get("name") == target), None)
-                if agent:
-                    agent["state_change_seq"] += 1
-                    agent["agent_status"] = "working"
+            agent = next((a for a in self.agents if a["pane_id"] == target or a.get("name") == target), None)
+            if text == "/exit" and agent:
+                pid = agent["pane_id"]
+                self.agents = [a for a in self.agents if a["pane_id"] != pid]
+                if pid in self.panes:
+                    self.panes[pid]["procs"] = []
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": "4", "result": {"type": "ok"}}), "")
+            if self.advance_on_prompt and agent:
+                agent["state_change_seq"] += 1
+                agent["agent_status"] = "working"
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": "4", "result": {"type": "ok"}}), "")
 
         if args[:2] == ["agent", "start"]:
@@ -163,7 +175,12 @@ class FakeHerdr:
             if self.start_error:
                 return subprocess.CompletedProcess(cmd, 1, "", json.dumps({"error": {"code": self.start_error, "message": "x"}}))
             name, pane = args[2], args[args.index("--pane") + 1]
-            self.agents.append(make_agent(pane, name=name, status=self.start_status))
+            kind = args[args.index("--kind") + 1] if "--kind" in args else "copilot"
+            extra = args[args.index("--") + 1:] if "--" in args else []
+            self.agents = [a for a in self.agents if a["pane_id"] != pane]
+            self.agents.append(make_agent(pane, name=name, kind=kind, status=self.start_status))
+            if pane in self.panes:
+                self.panes[pane]["procs"] = [{"argv": [kind, *extra], "cwd": "/"}]
             if self.start_status == "blocked":
                 return subprocess.CompletedProcess(cmd, 1, "", json.dumps({"error": {"code": "agent_not_ready", "message": "blocked"}}))
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"type": "ok"}}), "")
@@ -247,6 +264,14 @@ class EnsureWatcherTests(unittest.TestCase):
         self.fake.start_on_run = False
         self.assertEqual(self.ensure(), 5)
         self.assertFalse((self.orch_dir / "watcher.json").exists())
+
+    def test_restart_replaces_running_watcher_in_same_tab_preserving_args(self) -> None:
+        self.assertEqual(self.ensure("--", "--stall-sec", "900", "--clear-after", "6"), 0)
+        pane = self.recorded_pane()
+        self.assertEqual(self.ensure("--restart"), 0)
+        self.assertEqual(len(self.fake.tabs), 1)
+        self.assertEqual([p for p, _ in self.fake.runs], [pane, pane])
+        self.assertEqual(shlex.split(self.fake.runs[1][1])[-4:], ["--stall-sec", "900", "--clear-after", "6"])
 
 
 COPILOT_APPROVAL_DIALOG = """ ● Verify hello.txt content and byte count
@@ -470,6 +495,86 @@ class SelfClearTests(unittest.TestCase):
         with mock.patch.object(mod, "OrchWatcher", return_value=fake_watcher), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(mod.cmd_watch(args, self.client), 0)
         self.assertIn("request-clear", self.fake.prompts[0][1])
+
+    def test_clear_relaunches_cli_when_state_md_model_differs_from_launch_argv(self) -> None:
+        (self.orch_dir / "STATE.md").write_text(
+            "## Panes\n"
+            "| Name | Pane ID | Role | Kind / Model / Effort / Context | Status |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| manager | w1:p1 | orchestrator | copilot / gemini-4-hydrogen / - / default | active |\n",
+            encoding="utf-8",
+        )
+        self.fake.agents[0].update(name=None, agent_status="idle")
+        self.fake.panes["w1:p1"] = {"workspace_id": "w1", "procs": [{
+            "pid": 59795,
+            "argv": ["copilot", "--model", "gemini-4-carbon", "--context", "long_context",
+                     "--reasoning-effort", "high", "--allow-all", "--add-dir", ".", "--resume=stale-uuid"],
+            "cwd": "/",
+        }]}
+        path = self.write_request(manager="w1:p1")
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done", msg)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.fake.prompts[0], ("w1:p1", "/exit"))
+        self.assertEqual(len(self.fake.started), 1)
+        started_argv = self.fake.started[0]
+        extra = started_argv[started_argv.index("--") + 1:]
+        self.assertEqual(extra, ["--model", "gemini-4-hydrogen", "--reasoning-effort", "high", "--allow-all", "--add-dir", "."])
+        self.assertIn("STATE.md", self.fake.prompts[1][1])
+
+    def test_clear_falls_back_to_slash_model_when_process_argv_unavailable(self) -> None:
+        (self.orch_dir / "STATE.md").write_text(
+            "## Panes\n"
+            "| Name | Pane ID | Role | Kind / Model / Effort / Context | Status |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| manager | w1:p1 | orchestrator | copilot / gemini-4-hydrogen / - / default | active |\n",
+            encoding="utf-8",
+        )
+        self.fake.agents[0]["agent_status"] = "idle"
+        path = self.write_request()
+        state, _ = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done")
+        self.assertFalse(path.exists())
+        self.assertEqual([text for _, text in self.fake.prompts[:2]], ["/clear", "/model gemini-4-hydrogen"])
+        self.assertIn("STATE.md", self.fake.prompts[2][1])
+
+    def test_relaunch_only_preserves_session_and_rewrites_model_flag(self) -> None:
+        (self.orch_dir / "STATE.md").write_text(
+            "## Panes\n"
+            "| Name | Pane ID | Role | Kind / Model / Effort / Context | Status |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| manager | w1:p1 | orchestrator | copilot / gemini-4-hydrogen / - / default | active |\n",
+            encoding="utf-8",
+        )
+        self.fake.agents[0].update(name=None, agent_status="idle")
+        self.fake.panes["w1:p1"] = {"workspace_id": "w1", "procs": [{
+            "pid": 59795,
+            "argv": ["copilot", "--model", "gemini-4-carbon", "--context", "long_context",
+                     "--reasoning-effort", "high", "--allow-all", "--add-dir", ".", "--resume=old-id"],
+            "cwd": "/",
+        }]}
+        self.fake.panes["w1:p9"] = {"workspace_id": "w1", "procs": [{
+            "argv": ["herdr-orch-watch", "watch", "--orch-dir", str(self.orch_dir), "--notify", "w1:p1"], "cwd": "/"}]}
+        (self.orch_dir / "watcher.json").write_text(json.dumps({"pane_id": "w1:p9"}), encoding="utf-8")
+        args = mod.build_parser().parse_args([
+            "request-clear", "--orch-dir", str(self.orch_dir), "--manager", "w1:p1",
+            "--relaunch-only", "--resume-session", "318c0360-live",
+        ])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mod.cmd_request_clear(args, self.client), 0)
+        req = json.loads((self.orch_dir / mod.CLEAR_REQUEST).read_text())
+        req["requested_at"] = time.time() - 10
+        (self.orch_dir / mod.CLEAR_REQUEST).write_text(json.dumps(req), encoding="utf-8")
+
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done", msg)
+        self.assertEqual(self.fake.prompts, [("w1:p1", "/exit")])
+        started_argv = self.fake.started[0]
+        extra = started_argv[started_argv.index("--") + 1:]
+        self.assertEqual(
+            extra,
+            ["--model", "gemini-4-hydrogen", "--reasoning-effort", "high", "--allow-all", "--add-dir", ".", "--resume=318c0360-live"],
+        )
 
 
 class OrchWatchUnitTests(unittest.TestCase):

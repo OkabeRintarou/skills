@@ -1443,6 +1443,25 @@ def watcher_daemon_orch_dir(proc: dict[str, Any]) -> Path | None:
     return path.resolve()
 
 
+def watcher_pid_for_orch(info: dict[str, Any], orch_dir: Path) -> int | None:
+    for proc in info.get("foreground_processes") or []:
+        if isinstance(proc, dict) and watcher_daemon_orch_dir(proc) == orch_dir:
+            pid = proc.get("pid")
+            if isinstance(pid, int) and pid > 0:
+                return pid
+    return None
+
+
+def pane_is_idle_shell(client: HerdrClient, pane_id: str) -> bool:
+    try:
+        info = client.pane_process_info(pane_id)
+    except HerdrError:
+        return False
+    procs = info.get("foreground_processes") or []
+    shell_pid = info.get("shell_pid")
+    return not procs or info.get("foreground_process_group_id") == shell_pid
+
+
 def pane_watcher_state(client: HerdrClient, pane_id: str, orch_dir: Path) -> str:
     """Classify a pane as `running` (our watcher), `idle_shell`, `busy` (other command) or `gone`."""
     try:
@@ -1456,6 +1475,30 @@ def pane_watcher_state(client: HerdrClient, pane_id: str, orch_dir: Path) -> str
     if not procs or info.get("foreground_process_group_id") == shell_pid:
         return "idle_shell"
     return "busy"
+
+
+def _stop_watcher_in_pane(client: HerdrClient, pane_id: str, orch_dir: Path, timeout_sec: float = 5.0) -> bool:
+    try:
+        info = client.pane_process_info(pane_id)
+    except HerdrError:
+        return False
+    pid = watcher_pid_for_orch(info, orch_dir)
+    if pid is not None and not client.machine and client.runner is default_runner:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    else:
+        try:
+            client._run_text(["pane", "send-keys", pane_id, "C-c"])
+        except HerdrError:
+            return False
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if pane_watcher_state(client, pane_id, orch_dir) == "idle_shell":
+            return True
+        time.sleep(0.2)
+    return pane_watcher_state(client, pane_id, orch_dir) == "idle_shell"
 
 
 def cmd_ensure_watcher(args: argparse.Namespace, client: HerdrClient) -> int:
@@ -1479,34 +1522,54 @@ def _ensure_watcher_locked(args: argparse.Namespace, client: HerdrClient, orch_d
         return 2
     mgr = client.get_agent(manager)
 
-    command_parts = cli_parts() + ["watch", "--orch-dir", str(orch_dir), "--manager", manager, "--notify", manager]
-    command_parts += [a for a in args.watch_args if a != "--"]
-    command = shlex.join(command_parts)
-
     record: dict[str, Any] = {}
     try:
         record = json.loads(record_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         pass
+
+    extra_watch_args = [a for a in args.watch_args if a != "--"]
+    command_parts = cli_parts() + ["watch", "--orch-dir", str(orch_dir), "--manager", manager, "--notify", manager]
+    if extra_watch_args:
+        command_parts += extra_watch_args
+        command = shlex.join(command_parts)
+    elif getattr(args, "restart", False) and isinstance(record.get("command"), str) and record["command"].strip():
+        command = record["command"].strip()
+    else:
+        command = shlex.join(command_parts)
+
+    restart = bool(getattr(args, "restart", False))
     reuse_pane: str | None = None
     recorded = str(record.get("pane_id") or "")
     if recorded:
         state = pane_watcher_state(client, recorded, orch_dir)
         if state == "running":
-            print(f"Watcher already running in {recorded} ({record_path})")
-            return 0
-        if state == "idle_shell":
+            if not restart:
+                print(f"Watcher already running in {recorded} ({record_path})")
+                return 0
+            if args.dry_run:
+                reuse_pane = recorded
+            elif _stop_watcher_in_pane(client, recorded, orch_dir):
+                reuse_pane = recorded
+            else:
+                print(f"Error: could not stop existing watcher in {recorded}", file=sys.stderr)
+                return 5
+        elif state == "idle_shell":
             reuse_pane = recorded
 
     if reuse_pane is None:
         for pane in client.list_panes(mgr.workspace_id or None):
             pid = str(pane.get("pane_id") or "")
             if pid and pid != recorded and pane_watcher_state(client, pid, orch_dir) == "running":
-                if not args.dry_run:
-                    write_json_atomic(record_path, {**record, "pane_id": pid, "manager": manager,
-                                                    "adopted_at": time.time()})
-                print(f"Adopted already-running watcher in {pid} ({record_path})")
-                return 0
+                if not restart:
+                    if not args.dry_run:
+                        write_json_atomic(record_path, {**record, "pane_id": pid, "manager": manager,
+                                                        "adopted_at": time.time()})
+                    print(f"Adopted already-running watcher in {pid} ({record_path})")
+                    return 0
+                if args.dry_run or _stop_watcher_in_pane(client, pid, orch_dir):
+                    reuse_pane = pid
+                    break
 
     if args.dry_run:
         where = reuse_pane or f"new background tab '{WATCHER_LABEL}' in workspace {mgr.workspace_id or '-'}"
@@ -1536,6 +1599,375 @@ def _ensure_watcher_locked(args: argparse.Namespace, client: HerdrClient, orch_d
 
 CLEAR_REQUEST = "clear_request.json"
 CLEAR_REQUEST_TTL = 600
+KNOWN_AGENT_KINDS = ("copilot", "codex", "claude")
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _clean_spec_token(raw: str) -> str:
+    tok = raw.strip().strip("`").strip()
+    if not tok or tok.lower() in ("-", "default", "none") or (tok.startswith("<") and tok.endswith(">")):
+        return ""
+    return tok
+
+
+def _normalize_context_token(raw: str) -> str:
+    tok = raw.strip().strip("`").strip().lower()
+    if not tok or tok in ("-", "none") or (tok.startswith("<") and tok.endswith(">")):
+        return ""
+    if tok.startswith("long") or "1m" in tok:
+        return "long"
+    if tok.startswith("default"):
+        return "default"
+    return ""
+
+
+def parse_state_pane_spec(state_path: Path, pane_id: str, name: str | None = None) -> dict[str, str]:
+    """Read `Kind / Model / Effort / Context` for `pane_id` (or `name`) from `STATE.md` -> `## Panes`."""
+    try:
+        lines = state_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    in_panes = False
+    name_idx = 0
+    pane_idx = 1
+    spec_idx: int | None = None
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            in_panes = stripped[3:].strip().lower().startswith("panes")
+            spec_idx = None
+            continue
+        if not in_panes or not stripped.startswith("|"):
+            continue
+        cells = [c.strip().strip("`").strip() for c in stripped.strip("|").split("|")]
+        if len(cells) < 3:
+            continue
+        if all(not c or set(c) <= {"-", ":"} for c in cells):
+            continue
+        if spec_idx is None:
+            lowered = [c.lower() for c in cells]
+            for idx, col in enumerate(lowered):
+                if col == "name":
+                    name_idx = idx
+                elif col in ("pane id", "pane"):
+                    pane_idx = idx
+                elif "model" in col:
+                    spec_idx = idx
+            if spec_idx is None and len(cells) >= 4:
+                spec_idx = 3
+            continue
+        if max(name_idx, pane_idx, spec_idx) >= len(cells):
+            continue
+        row_name = cells[name_idx]
+        row_pane = cells[pane_idx]
+        matched = (pane_id and row_pane == pane_id) or (name and row_name == name)
+        if not matched:
+            continue
+        parts = [p.strip() for p in cells[spec_idx].split("/")]
+        spec: dict[str, str] = {}
+        if len(parts) >= 1:
+            kind = _clean_spec_token(parts[0]).lower()
+            if kind in KNOWN_AGENT_KINDS:
+                spec["kind"] = kind
+        if len(parts) >= 2:
+            model = _clean_spec_token(parts[1])
+            if model:
+                spec["model"] = model
+        if len(parts) >= 3:
+            effort = _clean_spec_token(parts[2])
+            if effort:
+                spec["effort"] = effort
+        if len(parts) >= 4:
+            ctx = _normalize_context_token(parts[3])
+            if ctx:
+                spec["context"] = ctx
+        return spec
+    return {}
+
+
+def resolve_pane_spec(orch_dir: Path, mgr: AgentSnapshot, req: dict[str, Any] | None = None) -> dict[str, str]:
+    """Resolve target `{kind, model, effort, context}` with priority: `req` > `workers.json` > `STATE.md`."""
+    spec = parse_state_pane_spec(orch_dir / "STATE.md", mgr.pane_id, mgr.name)
+    try:
+        workers = json.loads((orch_dir / "workers.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        workers = {}
+    if isinstance(workers, dict):
+        for w_name, entry in workers.items():
+            if not isinstance(entry, dict):
+                continue
+            if (mgr.name and w_name == mgr.name) or (mgr.pane_id and entry.get("pane_id") == mgr.pane_id):
+                for key in ("kind", "model", "effort"):
+                    val = _clean_spec_token(str(entry.get(key) or ""))
+                    if val:
+                        spec[key] = val
+                ctx = _normalize_context_token(str(entry.get("context") or ""))
+                if ctx:
+                    spec["context"] = ctx
+                break
+    if req:
+        for key in ("kind", "model", "effort"):
+            val = _clean_spec_token(str(req.get(key) or ""))
+            if val:
+                spec[key] = val
+        ctx = _normalize_context_token(str(req.get("context") or ""))
+        if ctx:
+            spec["context"] = ctx
+    if not spec.get("kind") and mgr.kind in KNOWN_AGENT_KINDS:
+        spec["kind"] = str(mgr.kind)
+    return spec
+
+
+def find_agent_process(info: dict[str, Any], preferred_kind: str = "") -> tuple[int | None, str, list[str]] | None:
+    """Locate the foreground interactive agent CLI process `(pid, kind, argv)` in `pane_process_info`."""
+    candidates: list[tuple[int | None, str, list[str]]] = []
+    for proc in info.get("foreground_processes") or []:
+        if not isinstance(proc, dict):
+            continue
+        argv = proc.get("argv")
+        if not isinstance(argv, list) or not argv:
+            continue
+        str_argv = [str(x) for x in argv]
+        head0 = Path(str_argv[0]).name
+        if head0 in KNOWN_AGENT_KINDS:
+            pid = proc.get("pid")
+            candidates.append((pid if isinstance(pid, int) else None, head0, str_argv))
+        elif head0.startswith(("node", "python")) and len(str_argv) >= 2:
+            head1 = Path(str_argv[1]).name
+            if head1 in KNOWN_AGENT_KINDS:
+                pid = proc.get("pid")
+                candidates.append((pid if isinstance(pid, int) else None, head1, str_argv[1:]))
+    if not candidates:
+        return None
+    if preferred_kind:
+        for cand in candidates:
+            if cand[1] == preferred_kind:
+                return cand
+    return candidates[0]
+
+
+def extract_argv_model_context(kind: str, argv: Sequence[str]) -> tuple[str, str]:
+    """Return `(launch_model, launch_context)` parsed from an agent CLI `argv`."""
+    model = ""
+    context = ""
+    raw = list(argv[1:])
+    i = 0
+    while i < len(raw):
+        arg = raw[i]
+        if arg in ("--model", "-m") and i + 1 < len(raw):
+            model = raw[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--model="):
+            model = arg.split("=", 1)[1]
+        elif arg.startswith("-m="):
+            model = arg.split("=", 1)[1]
+        elif kind == "copilot":
+            if arg == "--context" and i + 1 < len(raw):
+                context = "long" if raw[i + 1] == "long_context" else ("default" if raw[i + 1] == "default" else "")
+                i += 2
+                continue
+            if arg.startswith("--context="):
+                val = arg.split("=", 1)[1]
+                context = "long" if val == "long_context" else ("default" if val == "default" else "")
+        elif kind == "codex":
+            if arg == "-c" and i + 1 < len(raw) and raw[i + 1].startswith("model_context_window="):
+                try:
+                    win = int(raw[i + 1].split("=", 1)[1])
+                    context = "long" if win >= 500_000 else "default"
+                except ValueError:
+                    pass
+                i += 2
+                continue
+        i += 1
+    if kind == "copilot" and not context:
+        context = "default"
+    return model, context
+
+
+def rewrite_agent_args(
+    kind: str,
+    raw_args: Sequence[str],
+    *,
+    model: str = "",
+    effort: str = "",
+    context: str = "",
+    resume_session: str = "",
+) -> list[str]:
+    """Rewrite an agent's CLI args with updated model/effort/context and clean session-resume flags."""
+    preserved: list[str] = []
+    args_list = list(raw_args)
+    i = 0
+    while i < len(args_list):
+        arg = args_list[i]
+        if arg in ("--continue",):
+            i += 1
+            continue
+        if arg in ("--resume", "-r"):
+            if i + 1 < len(args_list) and not args_list[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if arg.startswith("--resume=") or arg.startswith("--session-id="):
+            i += 1
+            continue
+        if arg == "--session-id":
+            i += 2 if i + 1 < len(args_list) else 1
+            continue
+        if model and arg in ("--model", "-m"):
+            i += 2 if i + 1 < len(args_list) else 1
+            continue
+        if model and (arg.startswith("--model=") or arg.startswith("-m=")):
+            i += 1
+            continue
+        if effort:
+            if kind == "copilot" and arg == "--reasoning-effort":
+                i += 2 if i + 1 < len(args_list) else 1
+                continue
+            if kind == "copilot" and arg.startswith("--reasoning-effort="):
+                i += 1
+                continue
+            if kind == "claude" and arg == "--effort":
+                i += 2 if i + 1 < len(args_list) else 1
+                continue
+            if kind == "claude" and arg.startswith("--effort="):
+                i += 1
+                continue
+            if kind == "codex" and arg == "-c" and i + 1 < len(args_list) and args_list[i + 1].startswith("model_reasoning_effort="):
+                i += 2
+                continue
+        if context in ("default", "long") and kind == "copilot":
+            if arg == "--context":
+                i += 2 if i + 1 < len(args_list) else 1
+                continue
+            if arg.startswith("--context="):
+                i += 1
+                continue
+        preserved.append(arg)
+        i += 1
+
+    head: list[str] = []
+    if model:
+        head += (["-m", model] if kind == "codex" else ["--model", model])
+    if context == "long" and kind == "copilot":
+        head += ["--context", "long_context"]
+    if effort:
+        if kind == "copilot":
+            head += ["--reasoning-effort", effort]
+        elif kind == "claude":
+            head += ["--effort", effort]
+        elif kind == "codex":
+            head += ["-c", f"model_reasoning_effort={effort}"]
+
+    tail: list[str] = []
+    if resume_session:
+        if kind == "copilot":
+            tail.append(f"--resume={resume_session}")
+        elif kind == "claude":
+            tail.extend(["--resume", resume_session])
+    return head + preserved + tail
+
+
+def wait_until_agent_ready(
+    client: HerdrClient,
+    target: str,
+    start_timeout: float,
+    *,
+    auto_dialogs: bool = True,
+    wait: Callable[[float], Any] = time.sleep,
+) -> tuple[bool, list[str], str]:
+    handled: list[str] = []
+    deadline = time.monotonic() + start_timeout
+    while True:
+        try:
+            status = client.get_agent(target).status
+        except HerdrError:
+            status = "unknown"
+        if status in ("idle", "done"):
+            return True, handled, status
+        screen = client.read_agent(target, source="visible") if status == "blocked" else ""
+        dialog = next((d for d in STARTUP_DIALOGS if d[0].search(screen)), None) if screen else None
+        if dialog and auto_dialogs and len(handled) < 6:
+            client.send_keys(target, *dialog[1])
+            handled.append(dialog[2])
+            wait(2.0)
+            continue
+        if status == "blocked" or time.monotonic() >= deadline:
+            excerpt = " // ".join(extract_tail_excerpt(screen, status="blocked")) if screen else status
+            return False, handled, sanitize_for_agent_ui(excerpt)
+        wait(1.0)
+
+
+def relaunch_agent_in_place(
+    client: HerdrClient,
+    mgr: AgentSnapshot,
+    kind: str,
+    new_args: Sequence[str],
+    *,
+    proc_pid: int | None = None,
+    wait: Callable[[float], Any] = time.sleep,
+    start_timeout: float = 60.0,
+) -> tuple[bool, str]:
+    """Exit the running CLI in `mgr.pane_id` and start `kind` with `new_args` in the same pane."""
+    try:
+        client.prompt_agent(mgr.pane_id, "/exit", verify=False)
+    except HerdrError:
+        pass
+
+    local_os = not client.machine and client.runner is default_runner
+    for _ in range(10):
+        idle = pane_is_idle_shell(client, mgr.pane_id)
+        alive = bool(proc_pid and local_os and _pid_alive(proc_pid))
+        if idle and not alive:
+            break
+        wait(0.5)
+    else:
+        if proc_pid and local_os and _pid_alive(proc_pid):
+            try:
+                os.kill(proc_pid, signal.SIGTERM)
+            except OSError:
+                pass
+            for _ in range(10):
+                if pane_is_idle_shell(client, mgr.pane_id) and not _pid_alive(proc_pid):
+                    break
+                wait(0.5)
+
+    if not pane_is_idle_shell(client, mgr.pane_id):
+        return False, f"pane {mgr.pane_id} did not return to idle shell after /exit"
+
+    agent_name = mgr.name or ""
+    if not agent_name:
+        candidate = "manager"
+        try:
+            taken = {a.name for a in client.list_agents() if a.name and a.pane_id != mgr.pane_id}
+        except HerdrError:
+            taken = set()
+        agent_name = candidate if candidate not in taken else f"manager-{mgr.pane_id.replace(':', '-')}"
+
+    try:
+        client.start_agent(agent_name, kind, mgr.pane_id, new_args, timeout_ms=int(start_timeout * 1000))
+    except HerdrError as exc:
+        if exc.code != "agent_not_ready":
+            return False, f"start_agent failed in {mgr.pane_id}: {exc}"
+
+    ok, _handled, detail = wait_until_agent_ready(client, mgr.pane_id, start_timeout, auto_dialogs=True, wait=wait)
+    if not ok:
+        return False, f"{mgr.pane_id} not ready after relaunch: {detail}"
+    return True, f"relaunched {mgr.pane_id} ({kind} {shlex.join(new_args)})"
 
 
 def process_clear_request(
@@ -1543,10 +1975,12 @@ def process_clear_request(
     orch_dir: Path,
     wait: Callable[[float], Any] = time.sleep,
 ) -> tuple[str, str]:
-    """Execute a Manager's own `request-clear`: once its turn has ended, send `/clear`, then the resume prompt.
+    """Execute a Manager's `request-clear` (or `--relaunch-only`) once its current turn ends.
 
-    Returns (state, message) where state is none / waiting / done / error. The request file is
-    rewritten with phase=cleared after `/clear` so a failed resume is retried without clearing twice.
+    If `STATE.md` / `workers.json` / `--model` specifies a model (or context) that differs from the
+    pane's CLI launch `--model`, the CLI is relaunched in-place with updated flags so `/clear` can
+    never revert the pane back to a stale launch `--model` (falling back to `/model <id>` when
+    process argv is unavailable).
     """
     path = orch_dir / CLEAR_REQUEST
     try:
@@ -1567,20 +2001,90 @@ def process_clear_request(
         return "error", f"clear request for {manager} expired after {CLEAR_REQUEST_TTL}s; wakeups resume"
     if mgr.status not in ("idle", "done") or time.time() - float(req.get("requested_at") or 0) < 2:
         return "waiting", f"clear requested; waiting for {manager} to finish its turn"
-    if req.get("phase") != "cleared":
-        try:
-            client.prompt_agent(manager, "/clear", verify=False)
-        except HerdrError as exc:
-            return "error", f"clear: /clear failed: {exc}"
-        write_json_atomic(path, {**req, "phase": "cleared", "cleared_at": time.time()})
-        wait(3.0)
-    msg = build_resume_message(orch_dir, manager, "上下文已按你的请求清空，这是自动恢复。")
+
+    spec = resolve_pane_spec(orch_dir, mgr, req)
+    desired_kind = spec.get("kind") or (mgr.kind or "")
+    desired_model = spec.get("model", "")
+    desired_effort = spec.get("effort", "")
+    desired_context = spec.get("context", "")
+
+    proc_info: tuple[int | None, str, list[str]] | None = None
+    launch_model = ""
+    launch_context = ""
     try:
-        client.prompt_agent(manager, msg, verify=True)
+        pinfo = client.pane_process_info(mgr.pane_id)
+        proc_info = find_agent_process(pinfo, desired_kind)
+        if proc_info is not None:
+            launch_model, launch_context = extract_argv_model_context(proc_info[1], proc_info[2])
+    except HerdrError:
+        proc_info = None
+
+    mode = str(req.get("mode") or "clear")
+    if mode == "relaunch":
+        if proc_info is None:
+            return "error", f"relaunch: could not inspect CLI argv for {mgr.pane_id}"
+        proc_pid, proc_kind, proc_argv = proc_info
+        new_args = rewrite_agent_args(
+            proc_kind,
+            proc_argv[1:],
+            model=desired_model,
+            effort=desired_effort,
+            context=desired_context,
+            resume_session=str(req.get("resume_session") or ""),
+        )
+        ok, detail = relaunch_agent_in_place(client, mgr, proc_kind, new_args, proc_pid=proc_pid, wait=wait)
+        if not ok:
+            return "error", f"relaunch: {detail}"
+        path.unlink(missing_ok=True)
+        return "done", detail
+
+    phase = str(req.get("phase") or "requested")
+    model_mismatch = bool(desired_model and launch_model != desired_model)
+    context_mismatch = bool(desired_context and launch_context and launch_context != desired_context)
+
+    if phase not in ("cleared", "relaunched", "model_set"):
+        if (model_mismatch or context_mismatch) and proc_info is not None and not client.machine:
+            proc_pid, proc_kind, proc_argv = proc_info
+            new_args = rewrite_agent_args(
+                proc_kind,
+                proc_argv[1:],
+                model=desired_model,
+                effort=desired_effort,
+                context=desired_context,
+                resume_session="",
+            )
+            ok, detail = relaunch_agent_in_place(client, mgr, proc_kind, new_args, proc_pid=proc_pid, wait=wait)
+            if not ok:
+                return "error", f"clear relaunch failed: {detail}"
+            phase = "relaunched"
+            write_json_atomic(path, {**req, "phase": phase, "cleared_at": time.time()})
+            wait(1.0)
+        else:
+            try:
+                client.prompt_agent(manager, "/clear", verify=False)
+            except HerdrError as exc:
+                return "error", f"clear: /clear failed: {exc}"
+            phase = "cleared"
+            write_json_atomic(path, {**req, "phase": phase, "cleared_at": time.time()})
+            wait(3.0)
+
+    if phase == "cleared" and model_mismatch and desired_kind in ("copilot", "claude"):
+        try:
+            client.prompt_agent(manager, f"/model {desired_model}", verify=False)
+        except HerdrError as exc:
+            return "error", f"clear: /model {desired_model} failed: {exc}"
+        phase = "model_set"
+        write_json_atomic(path, {**req, "phase": phase})
+        wait(2.0)
+
+    target = mgr.pane_id if phase == "relaunched" else manager
+    msg = build_resume_message(orch_dir, target, "上下文已按你的请求清空，这是自动恢复。")
+    try:
+        client.prompt_agent(target, msg, verify=True)
     except HerdrError as exc:
         return "error", f"clear: resume prompt failed (will retry): {exc}"
     path.unlink(missing_ok=True)
-    return "done", f"cleared and resumed {manager}"
+    return "done", f"cleared and resumed {manager}" + (f" (model={desired_model})" if desired_model else "")
 
 
 def cmd_request_clear(args: argparse.Namespace, client: HerdrClient) -> int:
@@ -1597,17 +2101,32 @@ def cmd_request_clear(args: argparse.Namespace, client: HerdrClient) -> int:
     if not pane or pane_watcher_state(client, pane, orch_dir) != "running":
         print("Error: no running watcher executes clear requests; run `ensure-watcher` first", file=sys.stderr)
         return 3
-    state_path = orch_dir / "STATE.md"
-    try:
-        age = time.time() - state_path.stat().st_mtime
-    except OSError:
-        age = float("inf")
-    if age > 600:
-        print(f"Warning: {state_path} was not updated in the last 10 minutes; update it before ending this turn.",
-              file=sys.stderr)
-    write_json_atomic(orch_dir / CLEAR_REQUEST, {"manager": manager, "requested_at": time.time(),
-                                                 "reason": args.reason, "phase": "requested"})
-    print(f"Clear requested for {manager}. End your turn now: the watcher will run /clear and send the resume prompt.")
+    relaunch_only = bool(getattr(args, "relaunch_only", False))
+    if not relaunch_only:
+        state_path = orch_dir / "STATE.md"
+        try:
+            age = time.time() - state_path.stat().st_mtime
+        except OSError:
+            age = float("inf")
+        if age > 600:
+            print(f"Warning: {state_path} was not updated in the last 10 minutes; update it before ending this turn.",
+                  file=sys.stderr)
+    payload: dict[str, Any] = {
+        "manager": manager,
+        "requested_at": time.time(),
+        "reason": args.reason,
+        "phase": "requested",
+        "mode": "relaunch" if relaunch_only else "clear",
+    }
+    for key in ("model", "effort", "context", "resume_session"):
+        val = getattr(args, key, "") or ""
+        if val:
+            payload[key] = val
+    write_json_atomic(orch_dir / CLEAR_REQUEST, payload)
+    if relaunch_only:
+        print(f"Relaunch requested for {manager}. End your turn now: the watcher will relaunch the CLI in-place with updated flags.")
+    else:
+        print(f"Clear requested for {manager}. End your turn now: the watcher will run /clear and send the resume prompt.")
     return 0
 
 
@@ -1696,28 +2215,13 @@ def cmd_spawn_worker(args: argparse.Namespace, client: HerdrClient) -> int:
             except HerdrError:
                 pass
             raise
-    handled: list[str] = []
-    deadline = time.monotonic() + args.start_timeout
-    while True:
-        try:
-            status = client.get_agent(args.name).status
-        except HerdrError:
-            status = "unknown"
-        if status in ("idle", "done"):
-            break
-        screen = client.read_agent(args.name, source="visible") if status == "blocked" else ""
-        dialog = next((d for d in STARTUP_DIALOGS if d[0].search(screen)), None) if screen else None
-        if dialog and not args.no_auto_dialogs and len(handled) < 6:
-            client.send_keys(args.name, *dialog[1])
-            handled.append(dialog[2])
-            time.sleep(2.0)
-            continue
-        if status == "blocked" or time.monotonic() >= deadline:
-            excerpt = " // ".join(extract_tail_excerpt(screen, status="blocked")) if screen else status
-            print(f"Error: {args.name} is not ready ({status}); inspect `herdr agent read {args.name} --source visible`: "
-                  f"{sanitize_for_agent_ui(excerpt)}", file=sys.stderr)
-            return 4
-        time.sleep(1.0)
+    ok, handled, detail = wait_until_agent_ready(
+        client, args.name, args.start_timeout, auto_dialogs=not args.no_auto_dialogs, wait=time.sleep,
+    )
+    if not ok:
+        print(f"Error: {args.name} is not ready; inspect `herdr agent read {args.name} --source visible`: {detail}",
+              file=sys.stderr)
+        return 4
 
     orch_dir = resolve_orch_dir(args)
     if orch_dir.is_dir():
@@ -1931,11 +2435,19 @@ def build_parser() -> argparse.ArgumentParser:
     # request-clear
     p_rc = sub.add_parser(
         "request-clear",
-        help="Manager asks the watcher to /clear it and send the resume prompt once its current turn ends.",
+        help="Manager asks the watcher to /clear it (or --relaunch-only) and send the resume prompt once its turn ends.",
     )
     p_rc.add_argument("--manager", default="", help="Manager agent name or pane ID (default: $HERDR_PANE_ID).")
     p_rc.add_argument("--orch-dir", default=".orch", help="Orchestration directory (default: .orch).")
     p_rc.add_argument("--reason", default="", help="Optional short reason, recorded in the request.")
+    p_rc.add_argument("--model", default="", help="Desired model ID (defaults to STATE.md Panes row if set).")
+    p_rc.add_argument("--effort", default="", help="Desired reasoning effort (defaults to STATE.md Panes row if set).")
+    p_rc.add_argument("--context", choices=("", "default", "long"), default="",
+                      help="Desired context tier (defaults to STATE.md Panes row if set).")
+    p_rc.add_argument("--relaunch-only", action="store_true",
+                      help="Relaunch the CLI in-place with updated --model/--context without clearing conversation.")
+    p_rc.add_argument("--resume-session", default="",
+                      help="Session ID to pass via --resume when using --relaunch-only.")
 
     # spawn-worker
     p_sw = sub.add_parser(
@@ -1965,6 +2477,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ens.add_argument("--manager", default="", help="Manager agent name or pane ID to notify (default: $HERDR_PANE_ID).")
     p_ens.add_argument("--orch-dir", default=".orch", help="Orchestration directory (default: .orch).")
     p_ens.add_argument("--start-timeout", type=float, default=10.0, help="Seconds to wait for the watcher to start (default: 10).")
+    p_ens.add_argument("--restart", action="store_true", help="Stop an already-running watcher and restart it in the same tab.")
     p_ens.add_argument("--dry-run", action="store_true", help="Print the planned action without changing panes.")
     p_ens.add_argument("watch_args", nargs=argparse.REMAINDER, help="Extra `watch` options after `--` (e.g. -- --stall-sec 900).")
 
