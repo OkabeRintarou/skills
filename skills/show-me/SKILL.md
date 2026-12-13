@@ -66,7 +66,7 @@ Use one focused HTML view for a rendered diagram, UI mockup, state comparison, o
 
 The helper creates a private cache directory by default. If `SHOW_ME_DIR` points to an existing directory, it must be private and owned by the current user (mode `0700`).
 
-Over SSH the server listens on loopback by default, so the user needs the printed `ssh -L` tunnel. If the user sets `SHOW_ME_BIND=ssh` (the address of the current SSH connection) or `SHOW_ME_BIND=<ip>`, the printed URL opens directly in their browser with no tunnel; anyone on that network who has the link can view it. If the helper says the directory is served on another address or port, run `show-me-open --stop` and retry.
+Over SSH the server listens on loopback by default, so the user needs the printed `ssh -L` tunnel. If the user sets `SHOW_ME_BIND=ssh` (the address of the current SSH connection) or `SHOW_ME_BIND=<ip>`, the printed URL opens directly in their browser with no tunnel; anyone on that network who has the link can view it. `SHOW_ME_BIND`, `SHOW_ME_PORT` and `SHOW_ME_IDLE_SEC` can also be set as `KEY=VALUE` lines in `${XDG_CONFIG_HOME:-~/.config}/show-me/config` (the environment wins), which works even when the agent was started without the user's shell profile. If the helper says the directory is served on another address or port, run `show-me-open --stop` and retry.
 
 For Mermaid, put the diagram text in a visible `<pre class="mermaid">`. HTML-escape `&`, `<`, and `>` as `&amp;`, `&lt;`, and `&gt;` inside the block. Use this pinned ESM import; if the CDN is unreachable, the diagram source stays readable in the page.
 
