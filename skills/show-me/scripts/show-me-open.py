@@ -166,10 +166,27 @@ def is_ip(value: object) -> bool:
     return True
 
 
+def setting(name: str, default: str) -> str:
+    """Environment first, then `KEY=VALUE` lines in $XDG_CONFIG_HOME/show-me/config, so the value
+    still applies when the agent was launched without the user's shell profile."""
+    if name in os.environ:
+        return os.environ[name]
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "show-me" / "config"
+    try:
+        lines = config.read_text().splitlines()
+    except OSError:
+        return default
+    for line in lines:
+        key, sep, value = line.partition("=")
+        if sep and key.strip().removeprefix("export ").strip() == name:
+            return value.strip().strip("\"'")
+    return default
+
+
 def bind_host() -> str:
     """Resolve SHOW_ME_BIND: `loopback` (default, needs an SSH tunnel), `ssh` (the address of the
     current SSH connection, so the user's browser can open the URL directly), or a literal IP."""
-    value = os.environ.get("SHOW_ME_BIND", "loopback").strip() or "loopback"
+    value = setting("SHOW_ME_BIND", "loopback").strip() or "loopback"
     if value == "loopback":
         return LOOPBACK
     if value == "ssh":
@@ -434,8 +451,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Opened {target} in the local browser.")
             else:
                 try:
-                    port = int(os.environ.get("SHOW_ME_PORT", "8765"))
-                    idle = float(os.environ.get("SHOW_ME_IDLE_SEC", "14400"))
+                    port = int(setting("SHOW_ME_PORT", "8765"))
+                    idle = float(setting("SHOW_ME_IDLE_SEC", "14400"))
                     if not (1 <= port <= 65535 and math.isfinite(idle) and idle > 0):
                         raise ValueError
                 except ValueError:

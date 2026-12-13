@@ -46,7 +46,8 @@ class ShowMeTests(unittest.TestCase):
             key: value for key, value in os.environ.items()
             if not key.startswith(("SHOW_ME_", "SSH_")) and key not in ("DISPLAY", "WAYLAND_DISPLAY")
         }
-        self.env.update(SHOW_ME_DIR=str(self.directory), SHOW_ME_PORT=str(self.port))
+        self.env.update(SHOW_ME_DIR=str(self.directory), SHOW_ME_PORT=str(self.port),
+                        XDG_CONFIG_HOME=str(self.temp / "config"))
         self.addCleanup(self.cli, "--stop")
 
     def cli(self, *args, env=None, timeout=5):
@@ -224,6 +225,19 @@ class ShowMeTests(unittest.TestCase):
         # Switching back to loopback while it runs must not orphan the daemon.
         self.assertEqual(self.cli("--no-browser", self.sample).returncode, 3)
         self.assertEqual(self.cli("--stop", env=env).returncode, 0)
+
+    def test_config_file_supplies_bind_when_env_is_unset(self):
+        config = self.temp / "config" / "show-me"
+        config.mkdir(parents=True)
+        (config / "config").write_text("# comment\nexport SHOW_ME_BIND=ssh\n")
+        env = dict(self.env, SSH_CONNECTION="10.0.0.5 51000 127.0.0.2 22")
+        result = self.cli("--no-browser", self.sample, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(urlsplit(result.stdout.splitlines()[0]).hostname, "127.0.0.2")
+        self.assertEqual(self.cli("--stop", env=env).returncode, 0)
+        env["SHOW_ME_BIND"] = "loopback"  # the environment overrides the file
+        result = self.cli("--no-browser", self.sample, env=env)
+        self.assertIn("ssh -N", result.stdout)
 
     def test_bind_rejects_wildcard_and_missing_ssh_connection(self):
         for env in (dict(self.env, SHOW_ME_BIND="0.0.0.0"), dict(self.env, SHOW_ME_BIND="ssh"),
