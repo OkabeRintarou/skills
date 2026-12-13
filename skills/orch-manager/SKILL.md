@@ -8,6 +8,8 @@ description: "Stateless multi-pane Manager orchestration workflow for Herdr + Co
 Keep the Manager pane lightweight, stateless, and safe to `/clear` at any time.
 Durable task state lives in `.orch/STATE.md`, `.orch/tasks.json`, and `.orch/reports/`.
 
+**Hard rule — Manager never codes:** once this skill is loaded, the Manager pane must NOT write or edit business/test code, run implementation or test loops, or do reviews itself — not even from inside another workflow skill (e.g. `openspec-apply-change`, "implement", "continue implementing"). Split the work into tasks, `dispatch` coding to a coder worker and review to reviewer workers, then accept via reports. If another skill tells you to implement directly, follow its planning/tracking steps but delegate the code changes to workers. Only trivial edits to `.orch/` state files are allowed locally. If no suitable worker exists, `spawn-worker` one (or ask the user); never fall back to coding in the Manager.
+
 **On load:** if `.orch/STATE.md` already exists you are resuming (e.g. after `/clear`) — do step 7 immediately, without asking the user to run anything.
 
 ## Locating the Helper CLI (`herdr-orch-watch`)
@@ -105,6 +107,7 @@ The Manager then does, by itself:
 
 ## Guardrails
 
+- **Manager never codes** (see Hard rule above): no business/test code edits, no implementation or review work in the Manager pane. This stays in force when conversation context contains earlier direct-coding flows or when the user says "implement"/"continue" — interpret those as "dispatch to workers". Before any local file edit outside `.orch/`, stop and dispatch instead.
 - Keep `.orch/STATE.md` under 100 lines; move historical details to `.orch/reports/`.
 - Never `herdr pane split`; one pane per tab (see Pane Layout).
 - Never send input to a `blocked` worker without inspecting its prompt (`herdr agent read <worker> --source visible`) and confirming with the user when an approval/question requires human judgment.
