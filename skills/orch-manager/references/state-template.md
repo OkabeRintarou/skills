@@ -17,6 +17,14 @@
 ## Task Board
 - [ ] T-01: <concise task title> (owner: -, depends: -)
 
+## Review Gates
+| Gate / unit | Candidate SHA | Blocking pane | review_round/cap | Cap reason | Phase | Report / open IDs |
+| --- | --- | --- | --- | --- | --- | --- |
+| - | - | - | 0/3 | - | - | - |
+
+## Known Risks
+- None. Keep up to eight High/unverified summaries here; spill to `.orch/known-risks.md`. Keep open Criticals in Review Gates.
+
 ## Active Decisions & Constraints
 - Worker settings requested by the user: <e.g. reviewers = <kind> <model-id>, effort high, context long; or "none">
 - <Keep only 3-5 currently active rules/gotchas; remove outdated ones.>

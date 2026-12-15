@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import importlib.util
 import io
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1435,6 +1437,411 @@ class OrchWatchUnitTests(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=2)
+
+
+class ReviewGateTests(unittest.TestCase):
+    gate = "task.T-01"
+    initial = "a" * 40
+    fixed = "b" * 40
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.orch = Path(directory.name) / ".orch"
+        self.registry = self.orch / "review_gates.json"
+        self.fake = FakeHerdr()
+        self.fake.agents = [make_agent(f"w1:p{index}", name=name) for index, name in
+                            enumerate(("reviewer", "advisor", "coder"), 1)]
+        self.client = mod.HerdrClient(runner=self.fake.runner)
+        self.parser = mod.build_parser()
+        self.cli("init")
+
+    def cli(self, *words: str, machine: str = "", orch: Path | None = None) -> tuple[int, str]:
+        prefix = ["--machine", machine] if machine else []
+        output = io.StringIO()
+        with mock.patch.object(mod, "HerdrClient", return_value=self.client), contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            status = mod.main([*prefix, *words, "--orch-dir", str(orch or self.orch)])
+        return status, output.getvalue()
+
+    def open(self, *extra: str, reviewer: str = "reviewer") -> tuple[int, str]:
+        return self.cli("review", "open", self.gate, "--reviewer", reviewer, "--members", "T-01",
+                        "--sha", self.initial, *extra)
+
+    def dispatch_args(self, role: str, task: str, *extra: str, pane: str = "") -> list[str]:
+        targets = {"blocking": "reviewer", "advisory": "advisor", "fix": "coder"}
+        return ["dispatch", pane or targets[role], "--task", task, "--review-gate", self.gate,
+                "--review-role", role, "--prompt", "Frozen scope", *extra]
+
+    def assign(self, role: str, task: str, *extra: str, pane: str = "") -> tuple[int, str]:
+        return self.cli(*self.dispatch_args(role, task, *extra, pane=pane))
+
+    def report(self, task: str) -> Path:
+        path = self.orch / "reports" / f"{task}.md"
+        path.write_text("# Review result\n- Status: DONE\n- Evidence: probe output\n", encoding="utf-8")
+        return path
+
+    def record(self, task: str, result: str, *extra: str) -> tuple[int, str]:
+        return self.cli("review", "record", self.gate, "--task", task, "--result", result, *extra)
+
+    def verdict(self, task: str, result: str, *extra: str) -> None:
+        self.report(task)
+        status, output = self.record(task, result, *extra)
+        self.assertEqual(status, 0, output)
+
+    def row(self) -> dict[str, Any]:
+        return json.loads(self.registry.read_text(encoding="utf-8"))["gates"][self.gate]
+
+    def fix_after_failure(self, task: str = "fix-1", sha: str = "b" * 40) -> None:
+        self.assertEqual(self.assign("fix", task)[0], 0)
+        self.verdict(task, "verified", "--sha", sha)
+
+    def test_cap_two_terminal_and_no_reopen_or_overlapping_units(self) -> None:
+        self.assertEqual(self.open("--cap", "2")[0], 0)
+        self.assertEqual(self.assign("fix", "early-fix")[0], 2)
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        self.verdict("review-1", "fail", "--open-ids", "H1,H2")
+        self.fix_after_failure()
+        self.assertEqual(self.assign("fix", "extra-fix")[0], 2)
+        self.assertEqual(self.assign("blocking", "review-2")[0], 0)
+        self.assertEqual(self.row()["phase"], "REVIEWING")
+        self.verdict("review-2", "fail", "--fixed-ids", "H1,H2", "--open-ids", "D2-regression")
+        row = self.row()
+        self.assertEqual((row["round"], row["phase"], row["selected"]), (2, "ACCEPTED_WITH_RISKS", self.fixed))
+        self.assertEqual(self.assign("blocking", "review-3", "--dry-run", "--force")[0], 2)
+        self.assertEqual(self.assign("fix", "cap-fix")[0], 2)
+        self.assertEqual(self.open()[0], 2)
+        self.assertEqual(self.cli("review", "open", "batch.B", "--reviewer", "reviewer", "--members", "T-01,T-02",
+                                  "--sha", self.initial)[0], 2)
+        self.assertNotIn(self.gate, self.cli("review", "list")[1])
+        self.assertIn("2/2 ACCEPTED_WITH_RISKS", self.cli("review", "list", "--gate", self.gate)[1])
+
+    def test_default_cap_three_refuses_fourth_round(self) -> None:
+        self.assertEqual(self.open()[0], 0)
+        self.assertEqual(self.row()["cap"], 3)
+        prior_ids = ""
+        for round_no, open_ids in enumerate(("H1,H2,H3", "D2-H1,D2-H2", "D3-H1"), 1):
+            task = f"review-{round_no}"
+            self.assertEqual(self.assign("blocking", task)[0], 0)
+            self.verdict(task, "fail", "--open-ids", open_ids, "--fixed-ids", prior_ids)
+            prior_ids = open_ids
+            if round_no < 3:
+                self.fix_after_failure(f"fix-{round_no}", str(round_no) * 40)
+        self.assertEqual(self.row()["round"], 3)
+        self.assertEqual(self.row()["phase"], "ACCEPTED_WITH_RISKS")
+        self.assertNotIn("NON_CONVERGED", self.row().get("flags", []))
+        self.assertEqual(self.assign("blocking", "review-4")[0], 2)
+
+    def test_non_converged_delta_escalates_still_open_critical(self) -> None:
+        self.assertEqual(self.open()[0], 0)
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        self.verdict("review-1", "fail", "--critical-ids", "C1", "--open-ids", "H1")
+        self.fix_after_failure()
+        self.assertEqual(self.assign("blocking", "review-2")[0], 0)
+        self.verdict("review-2", "fail", "--critical-ids", "C1", "--fixed-ids", "H1")
+        row = self.row()
+        self.assertEqual((row["phase"], row["selected"], row["open_ids"]), ("ESCALATED", "", ["C1"]))
+        self.assertIn("NON_CONVERGED", row["flags"])
+        self.assertEqual(self.assign("fix", "fix-2")[0], 2)
+        self.assertEqual(self.assign("blocking", "review-3")[0], 2)
+
+    def test_non_converged_delta_accepts_risks_when_blocker_count_does_not_fall(self) -> None:
+        self.assertEqual(self.open()[0], 0)
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        self.verdict("review-1", "fail", "--open-ids", "H1")
+        self.fix_after_failure()
+        self.assertEqual(self.assign("blocking", "review-2")[0], 0)
+        self.verdict("review-2", "fail", "--fixed-ids", "H1", "--open-ids", "D2-H2")
+        row = self.row()
+        self.assertEqual((row["phase"], row["selected"], row["open_ids"]), ("ACCEPTED_WITH_RISKS", self.fixed, ["D2-H2"]))
+        self.assertIn("NON_CONVERGED", row["flags"])
+        self.assertEqual(self.assign("fix", "fix-2")[0], 2)
+        self.assertEqual(self.assign("blocking", "review-3")[0], 2)
+
+    def test_converging_delta_below_cap_remains_fix_ready(self) -> None:
+        self.assertEqual(self.open()[0], 0)
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        self.verdict("review-1", "fail", "--open-ids", "H1,H2")
+        self.fix_after_failure()
+        self.assertEqual(self.assign("blocking", "review-2")[0], 0)
+        self.verdict("review-2", "fail", "--fixed-ids", "H1,H2", "--open-ids", "D2-H3")
+        row = self.row()
+        self.assertEqual((row["round"], row["cap"], row["phase"], row["selected"]), (2, 3, "FIX_READY", ""))
+        self.assertEqual(self.assign("fix", "fix-2")[0], 0)
+
+    def test_caps_four_and_five_open_without_approval(self) -> None:
+        for cap in (4, 5):
+            with self.subTest(cap=cap):
+                unit = f"T-0{cap}"
+                gate = f"task.{unit}"
+                self.assertEqual(self.cli("review", "open", gate, "--reviewer", "reviewer", "--members", unit,
+                                          "--sha", self.initial, "--cap", str(cap))[0], 0)
+                result, listing = self.cli("review", "list", "--gate", gate)
+                self.assertEqual(result, 0, listing)
+                self.assertIn(f"{gate} 0/{cap} READY", listing)
+
+    def test_caps_one_and_six_are_rejected(self) -> None:
+        for cap in (1, 6):
+            with self.subTest(cap=cap), self.assertRaises(SystemExit) as raised:
+                self.open("--cap", str(cap))
+            self.assertEqual(raised.exception.code, 2)
+        self.assertFalse(self.registry.exists())
+
+    def test_concurrent_reservation_and_resume_keep_round_count(self) -> None:
+        self.assertEqual(self.open()[0], 0)
+        self.assertEqual(self.cli("review", "open", "task.T-02", "--reviewer", "reviewer", "--members", "T-02",
+                                  "--sha", self.initial)[0], 0)
+        entered, release = threading.Event(), threading.Event()
+        args = self.parser.parse_args([*self.dispatch_args("blocking", "review-1"), "--orch-dir", str(self.orch)])
+
+        def prompt(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return {}
+
+        with mock.patch.object(self.client, "prompt_agent", side_effect=prompt), concurrent.futures.ThreadPoolExecutor() as pool:
+            first = pool.submit(mod.cmd_dispatch, args, self.client)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.assign("blocking", "competing", "--force")[0], 2)
+                self.assertEqual(self.cli("dispatch", "reviewer", "--task", "parallel-gate", "--prompt", "x", "--review-gate",
+                                          "task.T-02", "--review-role", "blocking")[0], 2)
+                self.assertIn("1/3 REVIEWING", self.cli("review", "list")[1])
+            finally:
+                release.set()
+            self.assertEqual(first.result(), 0)
+        self.client = mod.HerdrClient(runner=self.fake.runner)
+        self.assertEqual(self.assign("blocking", "after-clear")[0], 2)
+        self.assertEqual(list(self.row()["assignments"]), ["review-1"])
+
+    def test_binding_alias_guard_and_optional_advisory(self) -> None:
+        self.assertEqual(self.cli("review", "bind", "reviewer")[0], 0)
+        for pane in ("reviewer", "w1:p1"):
+            self.assertEqual(self.cli("dispatch", pane, "--task", "plain", "--prompt", "x", "--force", "--dry-run")[0], 2)
+            self.assertEqual(self.cli("resume", pane, "--dry-run")[0], 2)
+        self.assertEqual(self.open("--advisory", "advisor")[0], 0)
+        self.assertEqual(self.assign("blocking", "wrong-reviewer", pane="advisor")[0], 2)
+        self.assertEqual(self.assign("advisory", "wrong-advisor", pane="reviewer")[0], 2)
+        self.assertEqual(self.assign("advisory", "advice")[0], 0)
+        self.assertEqual(self.assign("advisory", "extra-advice")[0], 2)
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        self.verdict("review-1", "pass")
+        self.assertEqual(self.row()["phase"], "ACCEPTED")
+        self.assertFalse((self.orch / "reports/advice.md").exists())
+
+    def test_dry_run_header_no_writes_and_queued_no_wakeup(self) -> None:
+        self.assertEqual(self.open()[0], 0)
+        state = self.registry.read_bytes()
+        status, prompt = self.assign("blocking", "review-1", "--dry-run")
+        self.assertEqual(status, 0, prompt)
+        self.assertIn(f"role: blocking | review_round: 1 | SHA: {self.initial}", prompt)
+        self.assertIn("# Review Assignment", prompt)
+        self.assertIn(str(self.orch / "reports/review-1.md"), prompt)
+        self.assertFalse((self.orch / "tasks.json").exists())
+        self.assertEqual(self.fake.prompt_commands, [])
+        watcher = mod.OrchWatcher(self.client, self.orch, workers=["reviewer"])
+        self.assertEqual([*watcher.poll_once(now=1), *watcher.poll_once(now=100000)], [])
+        self.assertEqual(self.registry.read_bytes(), state)
+        status, prompt = self.cli("dispatch", "coder", "--task", "normal", "--prompt", "x", "--dry-run")
+        self.assertEqual(status, 0, prompt)
+        self.assertNotIn("review_round", prompt)
+
+    def test_preflight_and_failed_send_keep_only_uncertain_reservations(self) -> None:
+        self.assertEqual(self.open()[0], 0)
+        self.fake.agents[0]["agent_status"] = "working"
+        self.assertEqual(self.assign("blocking", "busy", "--force")[0], 3)
+        self.assertNotEqual(self.assign("blocking", "missing", pane="missing")[0], 0)
+        self.assertEqual(self.row()["round"], 0)
+        self.assertEqual(self.fake.prompt_commands, [])
+        self.fake.agents[0]["agent_status"] = "idle"
+        for code in ("binary_not_found", "prompt_too_large", "not_found"):
+            self.fake.prompt_error = {"code": code, "message": code}
+            self.assertNotEqual(self.assign("blocking", code)[0], 0)
+            self.assertEqual(self.row()["phase"], "READY")
+            self.assertEqual(self.row()["round"], 0)
+            self.assertNotIn(code, mod.load_tasks(self.orch))
+        self.fake.prompt_error = {"code": "agent_prompt_stalled", "message": "no activity"}
+        self.assertEqual(self.assign("blocking", "uncertain")[0], 4)
+        self.assertEqual(self.row()["round"], 1)
+        self.assertIn("uncertain", mod.load_tasks(self.orch))
+        self.assertEqual(self.assign("blocking", "resend")[0], 2)
+        self.assertEqual(self.record("uncertain", "unavailable")[0], 0)
+        self.assertEqual(self.row()["phase"], "ACCEPTED_WITH_RISKS")
+        self.assertEqual(self.row()["flags"], ["REVIEW_UNAVAILABLE"])
+
+    def test_crash_after_reservation_recovers_from_fresh_report_only(self) -> None:
+        self.assertEqual(self.open()[0], 0)
+        with mock.patch.object(mod, "mutate_tasks", side_effect=RuntimeError("interrupted write")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted write"):
+                self.assign("blocking", "interrupted")
+        self.assertEqual(self.row()["round"], 1)
+        self.assertFalse((self.orch / "tasks.json").exists())
+        self.assertEqual(self.record("interrupted", "pass")[0], 2)
+        report = self.report("interrupted")
+        os.utime(report, (0, 0))
+        self.assertEqual(self.record("interrupted", "pass")[0], 2)
+        self.verdict("interrupted", "pass")
+        self.assertEqual(self.row()["selected"], self.initial)
+
+    def test_gated_ids_not_reused_and_tasks_schema_unchanged(self) -> None:
+        self.assertEqual(self.open()[0], 0)
+        self.report("old-report")
+        self.assertEqual(self.assign("blocking", "old-report")[0], 2)
+        self.assertEqual(self.cli("dispatch", "coder", "--task", "plain", "--prompt", "x")[0], 0)
+        self.assertEqual(self.assign("blocking", "plain")[0], 2)
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        tasks = mod.load_tasks(self.orch)
+        self.assertEqual(set(tasks), {"plain", "review-1"})
+        self.assertEqual(tasks["plain"].keys(), tasks["review-1"].keys())
+        self.assertEqual(self.cli("dispatch", "coder", "--task", "review-1", "--prompt", "x", "--force")[0], 2)
+        self.verdict("review-1", "fail", "--open-ids", "H1")
+        self.assertEqual(self.assign("fix", "review-1")[0], 2)
+
+    def test_unsupported_delta_and_unreviewed_fix_not_accepted(self) -> None:
+        self.assertEqual(self.open()[0], 0)
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        self.verdict("review-1", "fail", "--open-ids", "H1")
+        self.fix_after_failure()
+        self.assertEqual(self.row()["selected"], "")
+        self.assertIn("# Review Fix Assignment", self.fake.prompts[-1][1])
+        self.assertEqual(self.assign("blocking", "review-2")[0], 0)
+        self.report("review-2")
+        self.assertEqual(self.record("review-2", "fail", "--open-ids", "new-fault")[0], 2)
+        self.assertEqual(self.record("review-2", "pass", "--sha", self.initial, "--fixed-ids", "H1")[0], 2)
+        self.assertEqual(self.record("review-2", "unavailable")[0], 0)
+        self.assertEqual(self.row()["selected"], self.initial)
+        self.assertIn("UNVERIFIED_FIX_DIFF", self.row()["flags"])
+
+    def test_critical_needs_explicit_verification_and_delta_can_escalate(self) -> None:
+        self.assertEqual(self.open()[0], 0)
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        self.verdict("review-1", "fail", "--critical-ids", "C1")
+        self.fix_after_failure()
+        self.assertEqual(self.assign("blocking", "review-2")[0], 0)
+        self.report("review-2")
+        self.assertEqual(self.record("review-2", "pass")[0], 2)
+        self.assertEqual(self.row()["critical_ids"], ["C1"])
+        self.assertEqual(self.record("review-2", "fail", "--critical-ids", "D2-critical")[0], 0)
+        self.assertEqual(self.row()["critical_ids"], ["C1", "D2-critical"])
+        self.assertEqual(self.row()["phase"], "ESCALATED")
+        self.assertEqual(self.assign("fix", "unearned-fix")[0], 2)
+
+    def test_previously_fixed_critical_requires_verification_on_next_sha(self) -> None:
+        self.assertEqual(self.open()[0], 0)
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        self.verdict("review-1", "fail", "--critical-ids", "C1", "--open-ids", "H1")
+        self.fix_after_failure()
+        self.assertEqual(self.assign("blocking", "review-2")[0], 0)
+        self.verdict("review-2", "fail", "--fixed-ids", "C1,H1", "--open-ids", "D2-high")
+        self.assertEqual(self.row()["critical_ids"], [])
+        self.fix_after_failure("fix-2", "c" * 40)
+        self.assertEqual(self.assign("blocking", "review-3")[0], 0)
+        self.report("review-3")
+        self.assertEqual(self.record("review-3", "pass", "--fixed-ids", "D2-high")[0], 2)
+        self.assertEqual(self.record("review-3", "pass", "--fixed-ids", "C1,D2-high")[0], 0)
+        self.assertEqual((self.row()["phase"], self.row()["selected"]), ("ACCEPTED", "c" * 40))
+
+    def test_late_critical_escalates_and_replayed_records_cannot_undo_it(self) -> None:
+        self.assertEqual(self.open("--advisory", "advisor")[0], 0)
+        self.assertEqual(self.assign("advisory", "advice")[0], 0)
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        self.verdict("review-1", "pass")
+        self.verdict("advice", "critical", "--critical-ids", "C1")
+        self.assertEqual(self.row()["phase"], "ESCALATED")
+        self.assertEqual(self.record("advice", "critical", "--critical-ids", "C1")[0], 0)
+        self.assertEqual(self.record("review-1", "pass")[0], 0)
+        self.assertEqual(self.record("review-1", "fail", "--open-ids", "H1")[0], 2)
+        self.assertEqual(self.row()["phase"], "ESCALATED")
+        self.assertEqual(self.assign("fix", "closed-fix")[0], 2)
+        self.assertIn("ESCALATED", self.cli("review", "list")[1])
+
+    def test_critical_clears_selection_and_pending_work_can_settle(self) -> None:
+        self.assertEqual(self.open("--advisory", "advisor")[0], 0)
+        self.assertEqual(self.assign("advisory", "advice-1")[0], 0)
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        self.verdict("review-1", "pass")
+        self.verdict("advice-1", "critical", "--critical-ids", "C1")
+        self.assertEqual((self.row()["phase"], self.row()["selected"]), ("ESCALATED", ""))
+
+        for index, role in ((2, "blocking"), (3, "fix")):
+            with self.subTest(role=role):
+                unit = f"T-0{index}"
+                self.gate = f"task.{unit}"
+                self.assertEqual(self.cli("review", "open", self.gate, "--reviewer", "reviewer", "--advisory", "advisor",
+                                          "--members", unit, "--sha", self.initial)[0], 0)
+                advice, pending = f"advice-{index}", f"pending-{index}"
+                self.assertEqual(self.assign("advisory", advice)[0], 0)
+                if role == "fix":
+                    self.assertEqual(self.assign("blocking", "pre-fix-review")[0], 0)
+                    self.verdict("pre-fix-review", "fail", "--open-ids", "H1")
+                self.assertEqual(self.assign(role, pending)[0], 0)
+                self.verdict(advice, "critical", "--critical-ids", "C1")
+                self.assertEqual(self.record(pending, "unavailable", "--fixed-ids", "C1")[0], 2)
+                self.assertEqual(self.record(pending, "unavailable")[0], 0)
+                self.assertEqual((self.row()["phase"], self.row()["round"], self.row()["critical_ids"]),
+                                 ("ESCALATED", 1, ["C1"]))
+        self.gate = "task.T-04"
+        self.assertEqual(self.cli("review", "open", self.gate, "--reviewer", "reviewer", "--members", "T-04",
+                                  "--sha", self.initial)[0], 0)
+        self.assertEqual(self.assign("blocking", "unrelated-review")[0], 0)
+        self.verdict("unrelated-review", "fail", "--open-ids", "H1")
+        self.assertEqual(self.assign("fix", "unrelated-fix")[0], 0)
+
+    def test_bound_working_panes_allow_gate_open_and_dispatch_preview(self) -> None:
+        self.assertEqual(self.open("--advisory", "advisor")[0], 0)
+        self.assertEqual(self.assign("advisory", "advice")[0], 0)
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        self.verdict("review-1", "pass")
+        for agent in self.fake.agents:
+            agent["agent_status"] = "working"
+        self.gate = "task.T-02"
+        self.assertEqual(self.cli("review", "open", self.gate, "--reviewer", "w1:p1", "--advisory", "advisor",
+                                  "--members", "T-02", "--sha", self.initial)[0], 0)
+        self.assertEqual(self.cli("review", "open", "task.T-03", "--reviewer", "coder", "--members", "T-03",
+                                  "--sha", self.initial)[0], 3)
+        state = self.registry.read_bytes()
+        tasks = mod.load_tasks(self.orch)
+        self.assertEqual(self.cli("dispatch", "coder", "--task", "plain", "--prompt", "x", "--dry-run")[0], 0)
+        self.assertEqual(self.assign("blocking", "preview", "--dry-run")[0], 0)
+        self.assertEqual(self.assign("blocking", "live", "--force")[0], 3)
+        self.assertEqual(self.registry.read_bytes(), state)
+        self.assertEqual(mod.load_tasks(self.orch), tasks)
+
+    def test_unavailable_delta_checks_criticals_on_reviewed_fallback(self) -> None:
+        self.assertEqual(self.open()[0], 0)
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        self.verdict("review-1", "fail", "--critical-ids", "C1", "--open-ids", "H1")
+        self.fix_after_failure()
+        self.assertEqual(self.assign("blocking", "review-2")[0], 0)
+        self.verdict("review-2", "fail", "--fixed-ids", "C1,H1", "--open-ids", "D2-H1")
+        self.fix_after_failure("fix-2", "c" * 40)
+        self.assertEqual(self.assign("blocking", "review-3")[0], 0)
+        self.assertEqual(self.record("review-3", "unavailable")[0], 0)
+        row = self.row()
+        self.assertEqual((row["phase"], row["selected"], row["critical_ids"]), ("ACCEPTED_WITH_RISKS", self.fixed, []))
+        self.assertEqual(row["open_ids"], ["D2-H1"])
+        self.assertEqual(row["flags"], ["REVIEW_UNAVAILABLE", "UNVERIFIED_FIX_DIFF"])
+
+    def test_corrupt_registry_and_unmounted_gated_operations_fail_closed(self) -> None:
+        missing = self.orch.parent / "unmounted"
+        self.assertEqual(self.cli("review", "list", machine="remote", orch=missing)[0], 2)
+        self.assertEqual(self.cli(*self.dispatch_args("blocking", "review-1"), machine="remote", orch=missing)[0], 2)
+        self.assertEqual(self.cli("dispatch", "coder", "--task", "plain", "--prompt", "x", machine="remote", orch=missing)[0], 0)
+        self.assertFalse(missing.exists())
+        for invalid in ("not-json", "{}", '{"reviewers": [], "gates": {"task.T-01": {}}}'):
+            self.registry.write_text(invalid, encoding="utf-8")
+            self.assertEqual(self.cli("dispatch", "coder", "--task", "normal", "--prompt", "x", "--dry-run")[0], 2)
+            self.assertEqual(self.cli("review", "list")[0], 2)
+        self.assertFalse((self.orch / "tasks.json").exists())
+
+    def test_review_state_and_report_fixture_limits(self) -> None:
+        state = (self.orch / "STATE.md").read_text(encoding="utf-8")
+        for template in (state, mod.DEFAULT_STATE_TEMPLATE):
+            self.assertLessEqual(len(template.splitlines()), 100)
+            for token in ("## Review Gates", "## Known Risks", "0/3", "Cap reason"):
+                self.assertIn(token, template)
+        report = (SCRIPT_PATH.parent.parent / "references/report-template.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(report.splitlines()), 30)
+        self.assertIn("Review verdict: PASS | FAIL | ADVISORY", report)
 
 
 class IsolatedHerdrIntegrationTest(unittest.TestCase):

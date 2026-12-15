@@ -70,8 +70,8 @@ herdr-orch-watch dispatch <worker> \
   --task T-01 \
   --prompt "Implement X and run targeted unit tests."
 ```
-If sending manually with `herdr agent prompt`, substitute `<TASK_ID>` and `<REPORT_PATH>` in `references/worker-prompt-suffix.md`; `<REPORT_PATH>` must be absolute so workers in other worktrees write to the Manager's report directory. Manual prompts do not create a durable task assignment.
-Immediately update `.orch/STATE.md` (`[~]` status, owner, start time, updated `Next Action`).
+Bind reviewer panes before assigning work. Use gated `dispatch` for every review, advisory pass and review fix; never plain `dispatch`, `resume` or raw pane input. Use a separate pane for non-code critique. See [Review protocol](references/review-protocol.md).
+For ordinary manual work only, substitute `<TASK_ID>` and absolute `<REPORT_PATH>` in `references/worker-prompt-suffix.md`; this does not create a durable task assignment. Update `.orch/STATE.md` with owner, status, start time and `Next Action`.
 
 ### 4. Wait with 0 LLM Tokens
 Let the separate watcher wake the Manager; do not poll in chat. `dispatch` and `resume` refuse busy/blocked targets unless `--force` is used. If prompt verification reports a swallowed prompt, inspect the target via `herdr agent read <worker> --source visible` before deciding whether to retry.
@@ -79,9 +79,8 @@ Let the separate watcher wake the Manager; do not poll in chat. `dispatch` and `
 ### 5. Accept & Advance on Wakeup
 When woken by the watcher (or user):
 1. Read only the referenced `.orch/reports/<task_id>.md` (<= 30 lines).
-2. If verification is needed, run `git diff --stat` (not raw multi-file diffs unless inspecting a specific hunk).
-3. Update `.orch/STATE.md`: mark `[x]` with commit hash + report path, prune obsolete constraints, update `Next Action`.
-4. Dispatch the next unblocked task.
+2. Before pinning or releasing reviewed work, apply the [Review protocol](references/review-protocol.md): one stable gate per task or batch, one blocking reviewer. Choose a ceiling of 2–5 rounds (default 3, no approval needed) and record why in `STATE.md`. Stop early if fixes do not converge; the ceiling is not a target. Never wait for the optional advisory pass or start automatic follow-ups for Known Risks or new advisory items.
+3. Mirror the gate decision in `.orch/STATE.md`, record accepted SHA and report, prune obsolete state and update `Next Action` before advancing.
 For `BLOCKED`, inspect the visible worker dialog before sending input and ask the user when human approval is needed. For `STALLED`, inspect recent visible output and decide whether to wait or intervene. For `EXITED`, check its report and task state before re-dispatching; a closed pane is not a completion.
 
 ### 6. Manage Your Own Context (`request-clear`)
@@ -101,7 +100,7 @@ The Manager then does, by itself:
 1. Read `.orch/STATE.md`.
 2. `herdr-orch-watch ensure-watcher` (idempotent; restarts the watcher tab only if it is gone).
 3. `herdr-orch-watch status`; read only new `.orch/reports/<task_id>.md`.
-4. Continue from `Next Action`.
+4. Run `herdr-orch-watch review list` and reconcile `.orch/STATE.md` before redispatching. `/clear`, new task IDs, worker replacement and gate closure never reset round counts or authorize follow-up. Continue from `Next Action`.
 
 `herdr-orch-watch resume <manager>` remains available for scripts or another pane that want to kick a cleared Manager; it is optional.
 
