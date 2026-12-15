@@ -150,6 +150,14 @@ DEFAULT_STATE_TEMPLATE = """# Orchestration State
 ## Task Board
 - [ ] T-01: <concise task title> (owner: -, depends: -)
 
+## Review Gates
+| Gate / unit | Candidate SHA | Blocking pane | review_round/cap | Cap reason | Phase | Report / open IDs |
+| --- | --- | --- | --- | --- | --- | --- |
+| - | - | - | 0/3 | - | - | - |
+
+## Known Risks
+- None. Keep up to eight High/unverified summaries here; spill to `.orch/known-risks.md`. Keep open Criticals in Review Gates.
+
 ## Active Decisions & Constraints
 - Keep `.orch/STATE.md` under 100 lines; store detailed task output in `.orch/reports/<task_id>.md`.
 - Workers write <= 30-line reports and end with `DONE <task_id>` or `BLOCKED <task_id>: <reason>`.
@@ -1290,6 +1298,268 @@ def cmd_status(args: argparse.Namespace, client: HerdrClient) -> int:
     return 0
 
 
+REVIEW_CLOSED = {"ACCEPTED", "ACCEPTED_WITH_RISKS", "ESCALATED"}
+REVIEW_PENDING = {"blocking": "REVIEWING", "fix": "FIXING"}
+REVIEW_READY = {"READY": "blocking", "DELTA_READY": "blocking", "FIX_READY": "fix"}
+REVIEW_CAPS = range(2, 6)
+REVIEW_FILE = "review_gates.json"
+
+
+def require_review(valid: Any, message: str) -> None:
+    if not valid:
+        raise HerdrError(message, code="review_gate", returncode=2)
+
+
+def review_sha(value: str) -> str:
+    require_review(re.fullmatch(r"[0-9a-fA-F]{7,64}", value), "expected a pinned commit SHA")
+    return value.lower()
+
+
+def review_ids(value: str) -> list[str]:
+    ids = value.split(",") if value else []
+    require_review(all(TASK_ID_RE.fullmatch(item) for item in ids), "invalid comma-separated IDs")
+    return sorted(set(ids))
+
+
+def load_reviews(orch_dir: Path) -> dict[str, Any]:
+    path = orch_dir / REVIEW_FILE
+    try:
+        registry = json.loads(path.read_text(encoding="utf-8"))
+        gates, reviewers = registry["gates"], registry["reviewers"]
+        valid = isinstance(reviewers, list) and all(isinstance(pane, str) and pane for pane in reviewers)
+        for gate in gates.values():
+            valid &= (gate["reviewer"] in reviewers and (not gate["advisory"] or gate["advisory"] in reviewers)
+                      and gate["phase"] in (REVIEW_CLOSED | set(REVIEW_PENDING.values()) | REVIEW_READY.keys())
+                      and type(gate["cap"]) is int and gate["cap"] in REVIEW_CAPS
+                      and type(gate["round"]) is int and 0 <= gate["round"] <= gate["cap"]
+                      and all(isinstance(gate[key], list) and all(TASK_ID_RE.fullmatch(item) for item in gate[key])
+                              for key in ("members", "open_ids", "critical_ids", "critical_history", "frozen_ids"))
+                      and all(isinstance(gate[key], str) for key in ("initial", "candidate", "reviewed", "selected", "last_review")))
+            for task, attempt in gate["assignments"].items():
+                valid &= bool(TASK_ID_RE.fullmatch(task) and isinstance(attempt["pane"], str)
+                              and attempt["role"] in ("blocking", "advisory", "fix") and isinstance(attempt["sha"], str)
+                              and type(attempt["round"]) is int and type(attempt["reserved_ns"]) is int)
+    except FileNotFoundError:
+        require_review(not path.is_symlink(), f"invalid review registry: {path}")
+        return {"reviewers": [], "gates": {}}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        valid = False
+    require_review(valid, f"invalid review registry: {path}")
+    return registry
+
+
+def update_reviews(orch_dir: Path, change: Callable[[dict[str, Any]], Any]) -> Any:
+    with (orch_dir / "tasks.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        registry = load_reviews(orch_dir)
+        result = change(registry)
+        write_json_atomic(orch_dir / REVIEW_FILE, registry)
+        return result
+
+
+def require_review_dir(orch_dir: Path) -> None:
+    require_review((orch_dir / "STATE.md").is_file() and (orch_dir / "reports").is_dir(),
+                   "review requires a mounted orchestration directory with STATE.md and reports/")
+
+
+def review_gate(registry: dict[str, Any], gate_id: str) -> dict[str, Any]:
+    require_review(gate_id in registry["gates"], f"unknown review gate: {gate_id}")
+    return registry["gates"][gate_id]
+
+
+def fresh_review_report(path: Path, attempt: dict[str, Any]) -> bool:
+    try:
+        info = path.stat()
+        return info.st_mtime_ns >= attempt["reserved_ns"] and info.st_size > 0 and path.is_file()
+    except OSError:
+        return False
+
+
+def record_review(args: argparse.Namespace, gate: dict[str, Any], reports: Path) -> None:
+    attempt = gate["assignments"].get(args.task)
+    require_review(attempt and not attempt.get("released"), "no live reservation for this task")
+    role, result = attempt["role"], args.result
+    critical_result = result == "critical"
+    sha = review_sha(args.sha) if args.sha else attempt["sha"]
+    opened, fixed, critical = (set(review_ids(ids)) for ids in (args.open_ids, args.fixed_ids, args.critical_ids))
+    entry = [result, sha, sorted(opened), sorted(fixed), sorted(critical)]
+    key = "critical" if critical_result else "verdict"
+    if key in attempt:
+        require_review(attempt[key] == entry, "conflicting record for this reservation")
+        return
+    if result != "unavailable":
+        require_review(fresh_review_report(reports / f"{args.task}.md", attempt), "fresh assigned report required")
+    phase = gate["phase"]
+    old_critical = set(gate["critical_ids"])
+    critical_history = set(gate["critical_history"]) | critical
+    if critical_result:
+        require_review(sha == (gate["selected"] or gate["candidate"]) and critical and not (opened or fixed),
+                       "critical evidence must apply to the active/selected SHA and name Critical IDs")
+        gate.update(phase="ESCALATED", selected="", critical_ids=sorted(old_critical | critical),
+                    critical_history=sorted(critical_history), open_ids=sorted(set(gate["open_ids"]) | critical))
+    elif role == "advisory":
+        require_review(result == "unavailable" and sha == attempt["sha"] and not (opened or fixed or critical),
+                       "advisory has no verdict; record only critical evidence or unavailability")
+    elif phase == "ESCALATED" and result == "unavailable":
+        require_review(attempt["round"] == gate["round"] and sha == attempt["sha"] and not (opened or fixed or critical),
+                       "invalid unavailability for escalated gate")
+    else:
+        require_review(phase == REVIEW_PENDING[role] and attempt["round"] == gate["round"], "stale review result")
+        if result == "verified":
+            require_review(role == "fix" and args.sha and not (opened or fixed or critical), "verified needs the fix SHA")
+            gate.update(candidate=sha, phase="DELTA_READY")
+        else:
+            require_review(sha == attempt["sha"], "result SHA differs from the reservation")
+            if result == "unavailable":
+                require_review(not (opened or fixed or critical), "unavailability cannot change findings")
+                flags = ["REVIEW_UNAVAILABLE"]
+                unreviewed = gate["reviewed"] and gate["candidate"] != gate["reviewed"]
+                if role == "fix" or unreviewed:
+                    flags.append("UNVERIFIED_FIX_DIFF")
+                gate.update(phase="ESCALATED" if old_critical else "ACCEPTED_WITH_RISKS", flags=flags,
+                            selected="" if old_critical else (gate["reviewed"] or gate["initial"]))
+            else:
+                require_review(role == "blocking" and result in ("pass", "fail"), "only blocking review can pass or fail")
+                known = set(gate["frozen_ids"])
+                new_ids = (opened | critical) - known
+                require_review(not (fixed & (opened | critical)) and fixed <= known, "invalid fixed IDs")
+                require_review(gate["round"] == 1 or all(item.startswith(f"D{gate['round']}-") for item in new_ids),
+                               "new delta regressions require D<round>-<id> IDs")
+                prior_open = set(gate["open_ids"])
+                remaining = (prior_open | opened | critical_history) - fixed
+                require_review(bool(remaining) == (result == "fail"), "PASS requires all open IDs verified; FAIL requires blockers")
+                critical_left = critical_history - fixed
+                non_converged = gate["round"] > 1 and result == "fail" and (
+                    bool(prior_open - fixed) or len(remaining) >= len(prior_open))
+                stop = gate["round"] == gate["cap"] or non_converged
+                phase = ("ESCALATED" if critical_left and (stop or (gate["round"] > 1 and critical - old_critical))
+                         else "ACCEPTED" if result == "pass" else "ACCEPTED_WITH_RISKS" if stop else "FIX_READY")
+                gate.update(phase=phase, reviewed=sha, last_review=args.task,
+                            frozen_ids=sorted(known | new_ids), open_ids=sorted(remaining), critical_ids=sorted(critical_left),
+                            critical_history=sorted(critical_history), selected=sha if phase in REVIEW_CLOSED - {"ESCALATED"} else "")
+                if non_converged:
+                    gate.setdefault("flags", []).append("NON_CONVERGED")
+    attempt[key] = entry
+
+
+def cmd_review(args: argparse.Namespace, client: HerdrClient) -> int:
+    orch_dir = resolve_orch_dir(args)
+    require_review_dir(orch_dir)
+    action = args.review_action
+    if action == "list":
+        registry = load_reviews(orch_dir)
+        gates = {args.gate: review_gate(registry, args.gate)} if args.gate else registry["gates"]
+        for gate_id, gate in gates.items():
+            if args.gate or gate["phase"] not in REVIEW_CLOSED - {"ESCALATED"}:
+                print(f"{gate_id} {gate['round']}/{gate['cap']} {gate['phase']} {gate['candidate']} "
+                      f"reviewer={gate['reviewer']} selected={gate['selected'] or '-'} open={','.join(gate['open_ids']) or '-'} "
+                      f"{' '.join(gate.get('flags', []))}".rstrip())
+                if args.gate:
+                    for task, attempt in gate["assignments"].items():
+                        status = "released" if attempt.get("released") else attempt.get("verdict", ["reserved"])[0]
+                        print(f"  {task} {attempt['role']} R{attempt['round']} {attempt['sha']} {status}")
+        return 0
+    if action == "record":
+        update_reviews(orch_dir, lambda registry: record_review(args, review_gate(registry, args.gate), orch_dir / "reports"))
+        return 0
+    reviewer_agent = ready_target(client, args.pane) if action == "bind" else client.get_agent(args.reviewer)
+    advisory_agent = client.get_agent(args.advisory) if action == "open" and args.advisory else None
+    reviewer = reviewer_agent.pane_id
+    advisory = advisory_agent.pane_id if advisory_agent else ""
+    require_review(reviewer and (action != "open" or not args.advisory or advisory), "reviewer pane ID could not be resolved")
+
+    def bind_or_open(registry: dict[str, Any]) -> None:
+        if action == "open":
+            for agent in (reviewer_agent, advisory_agent):
+                if agent and agent.status not in ("idle", "done") and not (
+                    agent.status == "working" and agent.pane_id in registry["reviewers"]
+                ):
+                    raise HerdrError(f"{agent.label} is {agent.status}; bind reviewers while idle",
+                                     code="target_busy", returncode=3)
+            members = review_ids(args.members)
+            kind, _, unit = args.gate.partition(".")
+            require_review(TASK_ID_RE.fullmatch(unit) and members and
+                           (kind == "batch" or (kind == "task" and members == [unit])), "invalid gate or acceptance unit")
+            gates = registry["gates"]
+            require_review(args.gate not in gates and not any(set(members).intersection(gate["members"]) for gate in gates.values()),
+                           "gate already exists or overlaps a registered acceptance unit")
+            require_review(reviewer != advisory, "blocking and advisory panes must differ")
+            sha = review_sha(args.sha)
+            gates[args.gate] = dict(members=members, initial=sha, candidate=sha, reviewed="", selected="", last_review="",
+                                   reviewer=reviewer, advisory=advisory, cap=args.cap, round=0, phase="READY",
+                                   open_ids=[], critical_ids=[], critical_history=[], frozen_ids=[], assignments={})
+        registry["reviewers"] = sorted(set(registry["reviewers"]) | ({reviewer, advisory} - {""}))
+
+    update_reviews(orch_dir, bind_or_open)
+    return 0
+
+
+def check_review_dispatch(registry: dict[str, Any], task: str, pane: str, gated: bool) -> None:
+    require_review(gated or pane not in registry["reviewers"], "bound reviewer requires gated dispatch")
+    require_review(not any(task in gate["assignments"] for gate in registry["gates"].values()), "review task ID already used")
+
+
+def reserve_review(args: argparse.Namespace, orch_dir: Path, pane: str) -> tuple[str, dict[str, Any]]:
+    role = args.review_role
+    reports = orch_dir / "reports"
+    report = reports / f"{args.task}.md"
+
+    def reserve(registry: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        check_review_dispatch(registry, args.task, pane, True)
+        gate = review_gate(registry, args.review_gate)
+        require_review(args.task not in load_tasks(orch_dir) and not os.path.lexists(report), "task or report already exists")
+        require_review(gate["phase"] not in REVIEW_CLOSED, "review gate is closed")
+        attempts = gate["assignments"]
+        if role == "advisory":
+            require_review(pane == gate["advisory"] and not any(a["role"] == role and not a.get("released") for a in attempts.values()),
+                           "wrong advisory pane or advisory pass already used")
+        else:
+            require_review(gate["round"] < gate["cap"] and REVIEW_READY.get(gate["phase"]) == role, "review role not ready or cap reached")
+            require_review(pane == gate["reviewer"] if role == "blocking" else pane not in registry["reviewers"],
+                           "wrong pane for review role")
+        require_review(pane and not any(entry["pane"] == pane and not (entry.get("released") or entry.get("verdict"))
+                                       and not fresh_review_report(reports / f"{task}.md", entry)
+                                       for row in registry["gates"].values() for task, entry in row["assignments"].items()),
+                       "pane has an unresolved review assignment")
+        round_no = max(1, gate["round"] + (role == "blocking"))
+        attempt = dict(role=role, pane=pane, round=round_no, sha=gate["candidate"], reserved_ns=time.time_ns())
+        template = "coder-fix-prompt.md" if role == "fix" else "reviewer-prompt.md"
+        instructions = render_reference(template, "", {}).strip()
+        require_review(instructions, f"missing review prompt template: {template}")
+        prior = reports / f"{gate['last_review']}.md" if gate["last_review"] else "-"
+        first = next((reports / f"{task}.md" for task, entry in attempts.items()
+                      if entry["role"] == "blocking" and entry["round"] == 1 and entry.get("verdict")), "-")
+        header = (f"Gate: {args.review_gate} | role: {role} | review_round: {round_no} | SHA: {attempt['sha']}\n"
+                  f"Initial SHA: {gate['initial']} | Previous reviewed SHA: {gate['reviewed'] or '-'}\n"
+                  f"Frozen IDs: {', '.join(gate['frozen_ids']) or '-'} | Open IDs: {', '.join(gate['open_ids']) or '-'}\n"
+                  f"Critical IDs to verify on this SHA: {', '.join(gate['critical_history']) or '-'}\n"
+                  f"R1 blocking report: {first} | Prior blocking report: {prior}\nReport: {report}\n\n{instructions}")
+        attempts[args.task] = attempt
+        if role != "advisory":
+            gate.update(round=round_no, phase=REVIEW_PENDING[role])
+        return header, attempt
+
+    if args.dry_run:
+        return reserve(load_reviews(orch_dir))
+    return update_reviews(orch_dir, reserve)
+
+
+def release_review(orch_dir: Path, args: argparse.Namespace, reservation: dict[str, Any]) -> None:
+    def release(registry: dict[str, Any]) -> None:
+        gate = review_gate(registry, args.review_gate)
+        attempt = gate["assignments"][args.task]
+        if attempt == reservation and not attempt.get("released"):
+            attempt["released"] = True
+            if gate["phase"] == REVIEW_PENDING.get(attempt["role"]):
+                if attempt["role"] == "blocking":
+                    gate["round"] -= 1
+                    gate["phase"] = "DELTA_READY" if gate["round"] else "READY"
+                else:
+                    gate["phase"] = "FIX_READY"
+
+    update_reviews(orch_dir, release)
+
+
 def cmd_dispatch(args: argparse.Namespace, client: HerdrClient) -> int:
     if not TASK_ID_RE.fullmatch(args.task):
         print("Error: --task must match [A-Za-z0-9][A-Za-z0-9._-]*", file=sys.stderr)
@@ -1300,6 +1570,10 @@ def cmd_dispatch(args: argparse.Namespace, client: HerdrClient) -> int:
     orch_dir = resolve_orch_dir(args)
     reports_dir = orch_dir / "reports"
     local_tasks = not args.machine or orch_dir.is_dir()
+    gated = bool(args.review_gate)
+    require_review(gated == bool(args.review_role), "--review-gate and --review-role must be supplied together")
+    if gated:
+        require_review_dir(orch_dir)
 
     if args.prompt_file:
         try:
@@ -1313,13 +1587,22 @@ def cmd_dispatch(args: argparse.Namespace, client: HerdrClient) -> int:
         print("Error: --prompt or --prompt-file must provide non-empty text", file=sys.stderr)
         return 2
 
+    registry = load_reviews(orch_dir) if local_tasks else {"reviewers": [], "gates": {}}
+    if args.dry_run:
+        agent = client.get_agent(args.worker) if gated or registry["reviewers"] else None
+    else:
+        agent = ready_target(client, args.worker, args.force and not gated)
+    if gated:
+        header, reservation = reserve_review(args, orch_dir, agent.pane_id)
+        prompt_text = f"{header}\n\n{prompt_text}"
+    else:
+        check_review_dispatch(registry, args.task, agent.pane_id if agent else "", False)
     full_prompt = build_worker_prompt(prompt_text, args.task, reports_dir)
     if args.dry_run:
         print(f"[dry-run] target={args.worker} task={args.task}")
         print(full_prompt)
         return 0
 
-    agent = ready_target(client, args.worker, args.force)
     if not args.machine:
         reports_dir.mkdir(parents=True, exist_ok=True)
     dispatched_at = time.time()
@@ -1328,6 +1611,8 @@ def cmd_dispatch(args: argparse.Namespace, client: HerdrClient) -> int:
     if local_tasks:
         def record(tasks: dict[str, dict[str, Any]]) -> None:
             nonlocal dispatched_at
+            if not gated:
+                check_review_dispatch(load_reviews(orch_dir), args.task, agent.pane_id, False)
             dispatched_at = time.time()
             try:
                 previous_mtime = report_path.stat().st_mtime_ns
@@ -1350,9 +1635,10 @@ def cmd_dispatch(args: argparse.Namespace, client: HerdrClient) -> int:
             }
         mutate_tasks(orch_dir, record)
     try:
-        client.prompt_agent(args.worker, full_prompt, verify=True)
+        client.prompt_agent(agent.pane_id if gated else args.worker, full_prompt, verify=True)
     except HerdrError as exc:
-        if local_tasks:
+        pre_send = exc.code in ("binary_not_found", "prompt_too_large", "not_found")
+        if local_tasks and (not gated or pre_send):
             def rollback(tasks: dict[str, dict[str, Any]]) -> None:
                 current = tasks.get(args.task)
                 if current and current.get("dispatched_at") == dispatched_at:
@@ -1362,6 +1648,8 @@ def cmd_dispatch(args: argparse.Namespace, client: HerdrClient) -> int:
                         elif task_id == args.task or tasks.get(task_id, {}).get("state") == "superseded":
                             tasks[task_id] = old
             mutate_tasks(orch_dir, rollback)
+        if gated and pre_send:
+            release_review(orch_dir, args, reservation)
         if exc.code in ("agent_prompt_stalled", "timeout"):
             print(f"Error: {exc}", file=sys.stderr)
             return 4
@@ -1400,6 +1688,9 @@ def cmd_resume(args: argparse.Namespace, client: HerdrClient) -> int:
     if not state_path.exists():
         print(f"Warning: {state_path} does not exist yet.", file=sys.stderr)
     msg = build_resume_message(orch_dir, args.manager, args.extra)
+    reviewers = load_reviews(orch_dir)["reviewers"]
+    if reviewers:
+        require_review(client.get_agent(args.manager).pane_id not in reviewers, "cannot resume a bound reviewer pane")
 
     if args.dry_run:
         print(f"[dry-run] target={args.manager}")
@@ -2399,6 +2690,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--orch-dir", default=".orch", help="Orchestration directory (default: .orch).")
     p_disp.add_argument("--dry-run", action="store_true", help="Print full prompt without sending.")
     p_disp.add_argument("--force", action="store_true", help="Prompt even when target is not idle/done.")
+    p_disp.add_argument("--review-gate", default="", help="Registered task.<id> or batch.<id> review gate.")
+    p_disp.add_argument("--review-role", choices=("blocking", "advisory", "fix"), help="Gated assignment role.")
+
+    p_review = sub.add_parser("review", help="Bind reviewers and manage bounded review gates.")
+    p_review.add_argument("--orch-dir", default=".orch")
+    actions = p_review.add_subparsers(dest="review_action", required=True)
+    bind, open_gate, list_gates, record = (actions.add_parser(action) for action in ("bind", "open", "list", "record"))
+    for action in (bind, open_gate, list_gates, record):
+        action.add_argument("--orch-dir", default=argparse.SUPPRESS)
+    bind.add_argument("pane")
+    open_gate.add_argument("gate")
+    open_gate.add_argument("--reviewer", required=True)
+    open_gate.add_argument("--advisory", default="")
+    open_gate.add_argument("--members", required=True)
+    open_gate.add_argument("--sha", required=True)
+    open_gate.add_argument("--cap", type=int, choices=REVIEW_CAPS, default=3, help="Blocking round ceiling (default: 3).")
+    list_gates.add_argument("--gate")
+    record.add_argument("gate")
+    record.add_argument("--task", required=True)
+    record.add_argument("--result", required=True, choices=("pass", "fail", "verified", "unavailable", "critical"))
+    for flag in ("--open-ids", "--fixed-ids", "--critical-ids", "--sha"):
+        record.add_argument(flag, default="")
 
     # resume
     p_res = sub.add_parser("resume", help="Send the minimal stateless resume prompt to a cleared Manager pane.")
@@ -2502,6 +2815,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_status(args, client)
         if args.command == "dispatch":
             return cmd_dispatch(args, client)
+        if args.command == "review":
+            return cmd_review(args, client)
         if args.command == "resume":
             return cmd_resume(args, client)
         if args.command == "watch":
