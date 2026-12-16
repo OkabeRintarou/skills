@@ -61,6 +61,8 @@ herdr-orch-watch ensure-watcher
 ```
 It is idempotent: it opens a background tab labelled `orch-watcher` in the Manager's workspace (focus unchanged), starts `watch --manager <self> --notify <self>` there, confirms it runs, and records the pane in `.orch/watcher.json`. If the recorded watcher is still running it does nothing; if it exited it restarts in the same tab; if the tab was closed it creates a new one; an already-running watcher for the same `.orch` elsewhere in the workspace is adopted instead of duplicated. Outside the Manager pane pass `--manager <name_or_pane>`; extra watch options go after `--` (e.g. `-- --stall-sec 900`). Run it again on every resume.
 
+The watcher never injects wakeups or `/clear` while the Manager's input box has active/changing user text (CLI placeholders/ghost hints count as empty). If a non-empty draft stays unchanged for `--draft-idle-sec` (default `300`s), the watcher stashes it to `.orch/drafts/<timestamp>.txt`, clears the input box, delivers the queued wakeup, and restores the draft (without Enter) when the Manager next becomes idle; if reading or clearing is unreliable, it keeps waiting and shows a Herdr notification instead.
+
 The watcher records assignments in `.orch/tasks.json` and will also pick up a tracked task that finished before its first poll. For a bounded one-shot wait instead of the daemon, use `watch --once --workers worker-be,worker-fe --timeout-sec 600`; a timeout exits 124 and leaves undelivered tasks available to the next watcher.
 
 ### 3. Dispatch a Task to a Worker
