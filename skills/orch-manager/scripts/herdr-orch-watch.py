@@ -9,6 +9,7 @@ delivers a compact event digest to a stateless Manager pane backed by `.orch/STA
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import datetime as dt
 import fcntl
@@ -24,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
@@ -1889,8 +1891,208 @@ def _ensure_watcher_locked(args: argparse.Namespace, client: HerdrClient, orch_d
 
 
 CLEAR_REQUEST = "clear_request.json"
+CLEAR_REQUEST_LOCK = "clear_request.lock"
 CLEAR_REQUEST_TTL = 600
+CLEAR_RELAUNCH_LEASE = 120
 KNOWN_AGENT_KINDS = ("copilot", "codex", "claude")
+AGENT_NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
+AGENT_NAME_MAX_LEN = 32
+MAX_RELAUNCH_NAME_ATTEMPTS = 5
+_PRE_SEND_EXIT_ERROR_CODES = ("binary_not_found", "not_found", "agent_blocked", "server_not_running")
+
+
+@dataclasses.dataclass(frozen=True)
+class _ClearRequestToken:
+    data: dict[str, Any]
+    stat_key: tuple[int, int, int, int]
+
+
+@dataclasses.dataclass
+class RelaunchResult:
+    ok: bool
+    detail: str
+    agent_name: str = ""
+    destructive: bool = False
+
+
+def _stat_key(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _read_clear_request_unlocked(path: Path) -> tuple[dict[str, Any], _ClearRequestToken] | None:
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            st = os.fstat(fh.fileno())
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    sk = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    return data, _ClearRequestToken(data=copy.deepcopy(data), stat_key=sk)
+
+
+def _read_clear_request(orch_dir: Path) -> tuple[dict[str, Any], _ClearRequestToken] | None:
+    path = orch_dir / CLEAR_REQUEST
+    if not path.is_file():
+        return None
+    with (orch_dir / CLEAR_REQUEST_LOCK).open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _read_clear_request_unlocked(path)
+
+
+def _write_clear_request(orch_dir: Path, payload: dict[str, Any]) -> _ClearRequestToken:
+    orch_dir.mkdir(parents=True, exist_ok=True)
+    path = orch_dir / CLEAR_REQUEST
+    with (orch_dir / CLEAR_REQUEST_LOCK).open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        write_json_atomic(path, payload)
+        sk = _stat_key(path)
+        assert sk is not None
+        return _ClearRequestToken(data=copy.deepcopy(payload), stat_key=sk)
+
+
+def _cas_write_clear_request(
+    orch_dir: Path,
+    expected: _ClearRequestToken,
+    new_payload: dict[str, Any],
+) -> _ClearRequestToken | None:
+    path = orch_dir / CLEAR_REQUEST
+    if not orch_dir.is_dir():
+        return None
+    with (orch_dir / CLEAR_REQUEST_LOCK).open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = _read_clear_request_unlocked(path)
+        if current is None:
+            return None
+        cur_data, cur_token = current
+        if cur_token.stat_key != expected.stat_key or cur_data != expected.data:
+            return None
+        write_json_atomic(path, new_payload)
+        sk = _stat_key(path)
+        if sk is None:
+            return None
+        return _ClearRequestToken(data=copy.deepcopy(new_payload), stat_key=sk)
+
+
+def _cas_unlink_clear_request(orch_dir: Path, expected: _ClearRequestToken) -> bool:
+    path = orch_dir / CLEAR_REQUEST
+    if not orch_dir.is_dir():
+        return False
+    with (orch_dir / CLEAR_REQUEST_LOCK).open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = _read_clear_request_unlocked(path)
+        if current is None:
+            return False
+        cur_data, cur_token = current
+        if cur_token.stat_key != expected.stat_key or cur_data != expected.data:
+            return False
+        path.unlink(missing_ok=True)
+        return True
+
+
+def _is_valid_agent_name(name: str) -> bool:
+    return bool(AGENT_NAME_RE.fullmatch(name))
+
+
+def _normalize_agent_slug(raw: str) -> str:
+    slug = re.sub(r"[^a-z0-9_-]+", "-", raw.lower()).strip("-_")
+    return re.sub(r"-{2,}", "-", slug)
+
+
+def _fit_agent_name(base: str, suffix: str = "") -> str:
+    """Combine `base` and `suffix` into a valid Herdr agent name (`[a-z][a-z0-9_-]{0,31}`)."""
+    clean_suffix = re.sub(r"[^a-z0-9_-]+", "-", suffix.lower())
+    if len(clean_suffix) >= AGENT_NAME_MAX_LEN:
+        clean_suffix = clean_suffix[: AGENT_NAME_MAX_LEN - 1]
+    max_base = AGENT_NAME_MAX_LEN - len(clean_suffix)
+    clean_base = _normalize_agent_slug(base)
+    if not clean_base or not ("a" <= clean_base[0] <= "z"):
+        clean_base = f"m-{clean_base}" if clean_base else "manager"
+    head = clean_base[:max_base].rstrip("-_")
+    if not head or not ("a" <= head[0] <= "z"):
+        head = "m"
+    return f"{head}{clean_suffix}"[:AGENT_NAME_MAX_LEN]
+
+
+def choose_relaunch_agent_name(preferred: str | None, pane_id: str, taken: Iterable[str]) -> str:
+    """Choose a valid Herdr agent name (`[a-z][a-z0-9_-]{0,31}`) not present in `taken`."""
+    occupied = {name for name in taken if name} | {name.lower() for name in taken if name}
+    raw_pref = (preferred or "").strip()
+    pane_slug = _normalize_agent_slug(pane_id)
+    pane_hash = hashlib.sha1((pane_id or "pane").encode("utf-8")).hexdigest()[:6]
+
+    candidates: list[str] = []
+
+    def add(name: str) -> None:
+        if _is_valid_agent_name(name) and name not in candidates:
+            candidates.append(name)
+
+    if raw_pref and _is_valid_agent_name(raw_pref):
+        add(raw_pref)
+
+    base = _normalize_agent_slug(raw_pref) if raw_pref else ""
+    if not base or not ("a" <= base[0] <= "z"):
+        base = "manager"
+    # Strip trailing numeric disambiguator so repeated relaunches do not chain -2-2-2.
+    stem = re.sub(r"-\d+\Z", "", base) or base
+    if not ("a" <= stem[0] <= "z"):
+        stem = "manager"
+
+    add(_fit_agent_name(base))
+    add(_fit_agent_name(stem))
+    if not raw_pref:
+        add("manager")
+
+    pane_qualified = stem
+    if pane_slug:
+        if stem == pane_slug or stem.endswith(f"-{pane_slug}"):
+            pane_qualified = _fit_agent_name(stem)
+        elif len(stem) + 1 + len(pane_slug) <= AGENT_NAME_MAX_LEN or len(pane_slug) <= 12:
+            pane_qualified = _fit_agent_name(stem, f"-{pane_slug}")
+        else:
+            pane_qualified = _fit_agent_name(f"{stem}-{pane_slug}", f"-{pane_hash}")
+        add(pane_qualified)
+        if stem != "manager":
+            if len("manager") + 1 + len(pane_slug) <= AGENT_NAME_MAX_LEN or len(pane_slug) <= 12:
+                add(_fit_agent_name("manager", f"-{pane_slug}"))
+            else:
+                add(_fit_agent_name(f"manager-{pane_slug}", f"-{pane_hash}"))
+
+    for cand in candidates:
+        if cand not in occupied:
+            return cand
+
+    for idx in range(2, 1000):
+        cand = _fit_agent_name(pane_qualified, f"-{idx}")
+        if _is_valid_agent_name(cand) and cand not in occupied:
+            return cand
+
+    for idx in range(1, 1000):
+        h = hashlib.sha1(f"{pane_id}:{raw_pref}:{idx}".encode("utf-8")).hexdigest()[:10]
+        cand = f"manager-{h}"
+        if cand not in occupied:
+            return cand
+    raise HerdrError(f"could not allocate unique agent name for {pane_id}", code="agent_name_taken")
+
+
+def _list_taken_agent_names(client: HerdrClient) -> set[str]:
+    """Return all agent names across active and idle records (including the target pane)."""
+    try:
+        return {a.name for a in client.list_agents() if a.name}
+    except HerdrError:
+        return set()
+
+
+def _is_name_conflict_error(exc: HerdrError) -> bool:
+    if exc.code == "agent_name_taken":
+        return True
+    msg = str(exc).lower()
+    return "agent name" in msg and ("already used" in msg or "already taken" in msg or "already in use" in msg)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -2075,14 +2277,20 @@ def extract_argv_model_context(kind: str, argv: Sequence[str]) -> tuple[str, str
                 val = arg.split("=", 1)[1]
                 context = "long" if val == "long_context" else ("default" if val == "default" else "")
         elif kind == "codex":
-            if arg == "-c" and i + 1 < len(raw) and raw[i + 1].startswith("model_context_window="):
-                try:
-                    win = int(raw[i + 1].split("=", 1)[1])
-                    context = "long" if win >= 500_000 else "default"
-                except ValueError:
-                    pass
-                i += 2
-                continue
+            if arg == "-c" and i + 1 < len(raw):
+                cfg = raw[i + 1]
+                if cfg.startswith("model_context_window="):
+                    try:
+                        win = int(cfg.split("=", 1)[1])
+                        context = "long" if win >= 500_000 else "default"
+                    except ValueError:
+                        pass
+                    i += 2
+                    continue
+                if cfg.startswith("model="):
+                    model = cfg.split("=", 1)[1].strip().strip("\"'")
+                    i += 2
+                    continue
         i += 1
     if kind == "copilot" and not context:
         context = "default"
@@ -2124,6 +2332,9 @@ def rewrite_agent_args(
             continue
         if model and (arg.startswith("--model=") or arg.startswith("-m=")):
             i += 1
+            continue
+        if model and kind == "codex" and arg == "-c" and i + 1 < len(args_list) and args_list[i + 1].startswith("model="):
+            i += 2
             continue
         if effort:
             if kind == "copilot" and arg == "--reasoning-effort":
@@ -2203,7 +2414,7 @@ def wait_until_agent_ready(
         wait(1.0)
 
 
-def relaunch_agent_in_place(
+def _relaunch_agent_in_place(
     client: HerdrClient,
     mgr: AgentSnapshot,
     kind: str,
@@ -2212,13 +2423,16 @@ def relaunch_agent_in_place(
     proc_pid: int | None = None,
     wait: Callable[[float], Any] = time.sleep,
     start_timeout: float = 60.0,
-) -> tuple[bool, str]:
+) -> RelaunchResult:
     """Exit the running CLI in `mgr.pane_id` and start `kind` with `new_args` in the same pane."""
     try:
         client.prompt_agent(mgr.pane_id, "/exit", verify=False)
-    except HerdrError:
-        pass
+    except HerdrError as exc:
+        if exc.code in _PRE_SEND_EXIT_ERROR_CODES:
+            return RelaunchResult(False, f"could not send /exit to {mgr.pane_id}: {exc}", destructive=False)
 
+    # Once /exit was sent (or its delivery outcome is uncertain), any later failure is destructive:
+    # the original agent may have exited or be exiting, so the request must not re-kill the pane.
     local_os = not client.machine and client.runner is default_runner
     for _ in range(10):
         idle = pane_is_idle_shell(client, mgr.pane_id)
@@ -2238,27 +2452,78 @@ def relaunch_agent_in_place(
                 wait(0.5)
 
     if not pane_is_idle_shell(client, mgr.pane_id):
-        return False, f"pane {mgr.pane_id} did not return to idle shell after /exit"
+        return RelaunchResult(False, f"pane {mgr.pane_id} did not return to idle shell after /exit", destructive=True)
 
-    agent_name = mgr.name or ""
-    if not agent_name:
-        candidate = "manager"
+    taken = _list_taken_agent_names(client)
+    agent_name = ""
+    for attempt in range(MAX_RELAUNCH_NAME_ATTEMPTS):
+        if attempt > 0 and not pane_is_idle_shell(client, mgr.pane_id):
+            return RelaunchResult(
+                False,
+                f"pane {mgr.pane_id} is no longer an idle shell before retry after name conflict",
+                destructive=True,
+            )
         try:
-            taken = {a.name for a in client.list_agents() if a.name and a.pane_id != mgr.pane_id}
-        except HerdrError:
-            taken = set()
-        agent_name = candidate if candidate not in taken else f"manager-{mgr.pane_id.replace(':', '-')}"
+            agent_name = choose_relaunch_agent_name(mgr.name, mgr.pane_id, taken)
+        except HerdrError as exc:
+            return RelaunchResult(False, f"start_agent name allocation failed in {mgr.pane_id}: {exc}", destructive=True)
+        try:
+            client.start_agent(agent_name, kind, mgr.pane_id, new_args, timeout_ms=int(start_timeout * 1000))
+            break
+        except HerdrError as exc:
+            if exc.code == "agent_not_ready":
+                break
+            if _is_name_conflict_error(exc):
+                taken.add(agent_name)
+                taken |= _list_taken_agent_names(client)
+                if attempt + 1 >= MAX_RELAUNCH_NAME_ATTEMPTS:
+                    return RelaunchResult(
+                        False,
+                        f"start_agent name conflict in {mgr.pane_id} after {MAX_RELAUNCH_NAME_ATTEMPTS} attempts: {exc}",
+                        destructive=True,
+                    )
+                continue
+            return RelaunchResult(False, f"start_agent failed in {mgr.pane_id}: {exc}", destructive=True)
 
     try:
-        client.start_agent(agent_name, kind, mgr.pane_id, new_args, timeout_ms=int(start_timeout * 1000))
+        ok, _handled, detail = wait_until_agent_ready(client, mgr.pane_id, start_timeout, auto_dialogs=True, wait=wait)
     except HerdrError as exc:
-        if exc.code != "agent_not_ready":
-            return False, f"start_agent failed in {mgr.pane_id}: {exc}"
-
-    ok, _handled, detail = wait_until_agent_ready(client, mgr.pane_id, start_timeout, auto_dialogs=True, wait=wait)
+        return RelaunchResult(
+            False,
+            f"wait after relaunch failed in {mgr.pane_id}: {exc}",
+            agent_name=agent_name,
+            destructive=True,
+        )
     if not ok:
-        return False, f"{mgr.pane_id} not ready after relaunch: {detail}"
-    return True, f"relaunched {mgr.pane_id} ({kind} {shlex.join(new_args)})"
+        return RelaunchResult(
+            False,
+            f"{mgr.pane_id} not ready after relaunch: {detail}",
+            agent_name=agent_name,
+            destructive=True,
+        )
+    return RelaunchResult(
+        True,
+        f"relaunched {mgr.pane_id} as {agent_name} ({kind} {shlex.join(new_args)})",
+        agent_name=agent_name,
+        destructive=True,
+    )
+
+
+def relaunch_agent_in_place(
+    client: HerdrClient,
+    mgr: AgentSnapshot,
+    kind: str,
+    new_args: Sequence[str],
+    *,
+    proc_pid: int | None = None,
+    wait: Callable[[float], Any] = time.sleep,
+    start_timeout: float = 60.0,
+) -> tuple[bool, str]:
+    """Exit the running CLI in `mgr.pane_id` and start `kind` with `new_args` in the same pane."""
+    res = _relaunch_agent_in_place(
+        client, mgr, kind, new_args, proc_pid=proc_pid, wait=wait, start_timeout=start_timeout
+    )
+    return res.ok, res.detail
 
 
 def process_clear_request(
@@ -2268,29 +2533,66 @@ def process_clear_request(
 ) -> tuple[str, str]:
     """Execute a Manager's `request-clear` (or `--relaunch-only`) once its current turn ends.
 
-    If `STATE.md` / `workers.json` / `--model` specifies a model (or context) that differs from the
-    pane's CLI launch `--model`, the CLI is relaunched in-place with updated flags so `/clear` can
-    never revert the pane back to a stale launch `--model` (falling back to `/model <id>` when
-    process argv is unavailable).
+    If `STATE.md` / `workers.json` / `--model` specifies a model (or context) that differs from a
+    known CLI launch `--model` / `--context`, the CLI is relaunched in-place with updated flags so
+    `/clear` never reverts to a stale launch flag. When the CLI launch `--model` is unknown (absent
+    from argv or unreadable), we avoid destructive relaunch and apply `/model <id>` after `/clear`
+    where supported (or relaunch only on an explicit `--model` request for CLIs without `/model`).
     """
-    path = orch_dir / CLEAR_REQUEST
-    try:
-        req = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    loaded = _read_clear_request(orch_dir)
+    if loaded is None:
         return "none", ""
+    req, token = loaded
+    now = time.time()
+    try:
+        requested_at = float(req.get("requested_at") or 0)
+    except (TypeError, ValueError):
+        requested_at = 0.0
+    phase = str(req.get("phase") or "requested")
+
+    if phase == "failed":
+        try:
+            failed_at = float(req.get("failed_at") or requested_at)
+        except (TypeError, ValueError):
+            failed_at = requested_at
+        if now - failed_at > CLEAR_REQUEST_TTL:
+            _cas_unlink_clear_request(orch_dir, token)
+        return "none", ""
+
+    if phase == "relaunching":
+        rpid = req.get("relaunch_pid")
+        try:
+            rstart = float(req.get("relaunch_started_at") or requested_at)
+        except (TypeError, ValueError):
+            rstart = requested_at
+        if isinstance(rpid, int) and rpid > 0 and rpid != os.getpid() and _pid_alive(rpid) and (now - rstart) < CLEAR_RELAUNCH_LEASE:
+            return "waiting", f"relaunch already in progress (pid {rpid})"
+        aborted = {
+            **req,
+            "phase": "failed",
+            "failed_at": now,
+            "error": "previous relaunch did not complete",
+        }
+        if _cas_write_clear_request(orch_dir, token, aborted) is None:
+            return "waiting", "clear request superseded by newer request"
+        return "error", f"clear relaunch for {req.get('manager') or '-'} did not complete; marked failed so new sessions are not killed"
+
     manager = str(req.get("manager") or "")
     if not manager:
-        path.unlink(missing_ok=True)
+        _cas_unlink_clear_request(orch_dir, token)
         return "error", "clear request without manager discarded"
+    if now - requested_at > CLEAR_REQUEST_TTL:
+        # Never hold wakeups forever (e.g. Herdr misreports the Manager as working).
+        if not _cas_unlink_clear_request(orch_dir, token):
+            return "waiting", "clear request superseded by newer request"
+        return "error", f"clear request for {manager} expired after {CLEAR_REQUEST_TTL}s; wakeups resume"
+
+    lookup_target = str(req.get("pane_id") or manager) if phase == "relaunched" else manager
     try:
-        mgr = client.get_agent(manager)
+        mgr = client.get_agent(lookup_target)
     except HerdrError as exc:
         return "error", f"clear: manager lookup failed: {exc}"
-    if time.time() - float(req.get("requested_at") or 0) > CLEAR_REQUEST_TTL:
-        # Never hold wakeups forever (e.g. Herdr misreports the Manager as working).
-        path.unlink(missing_ok=True)
-        return "error", f"clear request for {manager} expired after {CLEAR_REQUEST_TTL}s; wakeups resume"
-    if mgr.status not in ("idle", "done") or time.time() - float(req.get("requested_at") or 0) < 2:
+    if mgr.status not in ("idle", "done") or time.time() - requested_at < 2:
         return "waiting", f"clear requested; waiting for {manager} to finish its turn"
 
     spec = resolve_pane_spec(orch_dir, mgr, req)
@@ -2310,6 +2612,7 @@ def process_clear_request(
     except HerdrError:
         proc_info = None
 
+    effective_kind = proc_info[1] if proc_info is not None else desired_kind
     mode = str(req.get("mode") or "clear")
     if mode == "relaunch":
         if proc_info is None:
@@ -2323,18 +2626,45 @@ def process_clear_request(
             context=desired_context,
             resume_session=str(req.get("resume_session") or ""),
         )
-        ok, detail = relaunch_agent_in_place(client, mgr, proc_kind, new_args, proc_pid=proc_pid, wait=wait)
-        if not ok:
-            return "error", f"relaunch: {detail}"
-        path.unlink(missing_ok=True)
-        return "done", detail
+        relaunching_req = {
+            **req,
+            "phase": "relaunching",
+            "pane_id": mgr.pane_id,
+            "relaunch_pid": os.getpid(),
+            "relaunch_started_at": time.time(),
+        }
+        relaunching_token = _cas_write_clear_request(orch_dir, token, relaunching_req)
+        if relaunching_token is None:
+            return "waiting", "clear request superseded by newer request"
+        token = relaunching_token
+        res = _relaunch_agent_in_place(client, mgr, proc_kind, new_args, proc_pid=proc_pid, wait=wait)
+        if not res.ok:
+            if res.destructive:
+                _cas_write_clear_request(
+                    orch_dir,
+                    token,
+                    {**relaunching_req, "phase": "failed", "failed_at": time.time(), "error": res.detail},
+                )
+            else:
+                _cas_write_clear_request(orch_dir, token, req)
+            return "error", f"relaunch: {res.detail}"
+        _cas_unlink_clear_request(orch_dir, token)
+        return "done", res.detail
 
-    phase = str(req.get("phase") or "requested")
-    model_mismatch = bool(desired_model and launch_model != desired_model)
+    explicit_req_model = bool(_clean_spec_token(str(req.get("model") or "")))
+    can_slash_model = effective_kind in ("copilot", "claude")
+    known_model_mismatch = bool(desired_model and launch_model and launch_model != desired_model)
+    unknown_launch_model = bool(desired_model and not launch_model)
     context_mismatch = bool(desired_context and launch_context and launch_context != desired_context)
+    relaunch_for_model = known_model_mismatch or (
+        unknown_launch_model and explicit_req_model and not can_slash_model
+    )
+    should_relaunch = (relaunch_for_model or context_mismatch) and proc_info is not None and not client.machine
+    need_slash_model = bool(desired_model and launch_model != desired_model and can_slash_model)
 
     if phase not in ("cleared", "relaunched", "model_set"):
-        if (model_mismatch or context_mismatch) and proc_info is not None and not client.machine:
+        if should_relaunch:
+            assert proc_info is not None
             proc_pid, proc_kind, proc_argv = proc_info
             new_args = rewrite_agent_args(
                 proc_kind,
@@ -2344,11 +2674,36 @@ def process_clear_request(
                 context=desired_context,
                 resume_session="",
             )
-            ok, detail = relaunch_agent_in_place(client, mgr, proc_kind, new_args, proc_pid=proc_pid, wait=wait)
-            if not ok:
-                return "error", f"clear relaunch failed: {detail}"
+            relaunching_req = {
+                **req,
+                "phase": "relaunching",
+                "pane_id": mgr.pane_id,
+                "relaunch_pid": os.getpid(),
+                "relaunch_started_at": time.time(),
+            }
+            relaunching_token = _cas_write_clear_request(orch_dir, token, relaunching_req)
+            if relaunching_token is None:
+                return "waiting", "clear request superseded by newer request"
+            token = relaunching_token
+            res = _relaunch_agent_in_place(client, mgr, proc_kind, new_args, proc_pid=proc_pid, wait=wait)
+            if not res.ok:
+                if res.destructive:
+                    _cas_write_clear_request(
+                        orch_dir,
+                        token,
+                        {**relaunching_req, "phase": "failed", "failed_at": time.time(), "error": res.detail},
+                    )
+                else:
+                    _cas_write_clear_request(orch_dir, token, req)
+                return "error", f"clear relaunch failed: {res.detail}"
             phase = "relaunched"
-            write_json_atomic(path, {**req, "phase": phase, "cleared_at": time.time()})
+            req = {**relaunching_req, "phase": phase, "cleared_at": time.time()}
+            if res.agent_name:
+                req["agent_name"] = res.agent_name
+            next_token = _cas_write_clear_request(orch_dir, token, req)
+            if next_token is None:
+                return "waiting", "clear request superseded after relaunch"
+            token = next_token
             wait(1.0)
         else:
             try:
@@ -2356,16 +2711,24 @@ def process_clear_request(
             except HerdrError as exc:
                 return "error", f"clear: /clear failed: {exc}"
             phase = "cleared"
-            write_json_atomic(path, {**req, "phase": phase, "cleared_at": time.time()})
+            req = {**req, "phase": phase, "cleared_at": time.time()}
+            next_token = _cas_write_clear_request(orch_dir, token, req)
+            if next_token is None:
+                return "waiting", "clear request superseded after /clear"
+            token = next_token
             wait(3.0)
 
-    if phase == "cleared" and model_mismatch and desired_kind in ("copilot", "claude"):
+    if phase == "cleared" and need_slash_model:
         try:
             client.prompt_agent(manager, f"/model {desired_model}", verify=False)
         except HerdrError as exc:
             return "error", f"clear: /model {desired_model} failed: {exc}"
         phase = "model_set"
-        write_json_atomic(path, {**req, "phase": phase})
+        req = {**req, "phase": phase}
+        next_token = _cas_write_clear_request(orch_dir, token, req)
+        if next_token is None:
+            return "waiting", "clear request superseded after /model"
+        token = next_token
         wait(2.0)
 
     target = mgr.pane_id if phase == "relaunched" else manager
@@ -2374,8 +2737,14 @@ def process_clear_request(
         client.prompt_agent(target, msg, verify=True)
     except HerdrError as exc:
         return "error", f"clear: resume prompt failed (will retry): {exc}"
-    path.unlink(missing_ok=True)
-    return "done", f"cleared and resumed {manager}" + (f" (model={desired_model})" if desired_model else "")
+    _cas_unlink_clear_request(orch_dir, token)
+    if desired_model and unknown_launch_model and phase == "cleared" and not can_slash_model:
+        suffix = f" (launch model unknown; desired={desired_model} unverified)"
+    elif desired_model:
+        suffix = f" (model={desired_model})"
+    else:
+        suffix = ""
+    return "done", f"cleared and resumed {manager}{suffix}"
 
 
 def cmd_request_clear(args: argparse.Namespace, client: HerdrClient) -> int:
@@ -2403,6 +2772,7 @@ def cmd_request_clear(args: argparse.Namespace, client: HerdrClient) -> int:
             print(f"Warning: {state_path} was not updated in the last 10 minutes; update it before ending this turn.",
                   file=sys.stderr)
     payload: dict[str, Any] = {
+        "request_id": uuid.uuid4().hex,
         "manager": manager,
         "requested_at": time.time(),
         "reason": args.reason,
@@ -2413,7 +2783,7 @@ def cmd_request_clear(args: argparse.Namespace, client: HerdrClient) -> int:
         val = getattr(args, key, "") or ""
         if val:
             payload[key] = val
-    write_json_atomic(orch_dir / CLEAR_REQUEST, payload)
+    _write_clear_request(orch_dir, payload)
     if relaunch_only:
         print(f"Relaunch requested for {manager}. End your turn now: the watcher will relaunch the CLI in-place with updated flags.")
     else:

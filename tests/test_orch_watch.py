@@ -78,6 +78,11 @@ class FakeHerdr:
         self.keys: list[list[str]] = []
         self.start_status = "idle"
         self.start_error = ""
+        self.start_errors: list[str] = []
+        self.strict_names = False
+        self.keep_idle_on_exit = False
+        self.on_start_agent: Any = None
+        self.on_prompt: Any = None
         self.closed: list[str] = []
 
     def _pane_cmd(self, cmd: Sequence[str], args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -157,13 +162,18 @@ class FakeHerdr:
         if args[:2] == ["agent", "prompt"]:
             self.prompt_commands.append(args)
             target, text = args[2], args[3]
+            if self.on_prompt is not None:
+                self.on_prompt(target, text)
             if self.prompt_error:
                 return subprocess.CompletedProcess(cmd, 1, "", json.dumps({"error": self.prompt_error}))
             self.prompts.append((target, text))
             agent = next((a for a in self.agents if a["pane_id"] == target or a.get("name") == target), None)
             if text == "/exit" and agent:
                 pid = agent["pane_id"]
-                self.agents = [a for a in self.agents if a["pane_id"] != pid]
+                if self.keep_idle_on_exit:
+                    agent["agent_status"] = "idle"
+                else:
+                    self.agents = [a for a in self.agents if a["pane_id"] != pid]
                 if pid in self.panes:
                     self.panes[pid]["procs"] = []
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": "4", "result": {"type": "ok"}}), "")
@@ -174,9 +184,20 @@ class FakeHerdr:
 
         if args[:2] == ["agent", "start"]:
             self.started.append(args)
-            if self.start_error:
-                return subprocess.CompletedProcess(cmd, 1, "", json.dumps({"error": {"code": self.start_error, "message": "x"}}))
+            if self.on_start_agent is not None:
+                self.on_start_agent(args)
+            err_code = self.start_errors.pop(0) if self.start_errors else self.start_error
+            if err_code:
+                return subprocess.CompletedProcess(cmd, 1, "", json.dumps({"error": {"code": err_code, "message": err_code}}))
             name, pane = args[2], args[args.index("--pane") + 1]
+            if self.strict_names:
+                if not mod.AGENT_NAME_RE.fullmatch(name):
+                    err = {"code": "invalid_agent_name",
+                           "message": "agent name must start with a lowercase letter and contain only lowercase letters, digits, '-' or '_' (1-32 characters)"}
+                    return subprocess.CompletedProcess(cmd, 1, "", json.dumps({"error": err}))
+                if any(a.get("name") == name for a in self.agents):
+                    err = {"code": "agent_name_taken", "message": f"agent name {name} is already used"}
+                    return subprocess.CompletedProcess(cmd, 1, "", json.dumps({"error": err}))
             kind = args[args.index("--kind") + 1] if "--kind" in args else "copilot"
             extra = args[args.index("--") + 1:] if "--" in args else []
             self.agents = [a for a in self.agents if a["pane_id"] != pane]
@@ -189,7 +210,7 @@ class FakeHerdr:
 
         if args[:2] == ["agent", "send-keys"]:
             self.keys.append(args[2:])
-            agent = next(a for a in self.agents if a.get("name") == args[2])
+            agent = next(a for a in self.agents if a.get("name") == args[2] or a["pane_id"] == args[2])
             agent["agent_status"] = "idle"
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"type": "ok"}}), "")
 
@@ -577,6 +598,467 @@ class SelfClearTests(unittest.TestCase):
             extra,
             ["--model", "gemini-4-hydrogen", "--reasoning-effort", "high", "--allow-all", "--add-dir", ".", "--resume=318c0360-live"],
         )
+
+    def _write_state_md(self, pane_id: str, spec_cell: str) -> None:
+        (self.orch_dir / "STATE.md").write_text(
+            "## Panes\n"
+            "| Name | Pane ID | Role | Kind / Model / Effort / Context | Status |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            f"| manager | {pane_id} | orchestrator | {spec_cell} | active |\n",
+            encoding="utf-8",
+        )
+
+    def test_unknown_launch_model_uses_slash_model_without_relaunch(self) -> None:
+        for kind, model in (("copilot", "claude-haiku-4.5"), ("claude", "claude-opus-5.5")):
+            with self.subTest(kind=kind):
+                self.fake = FakeHerdr()
+                self.client = mod.HerdrClient(runner=self.fake.runner)
+                self._write_state_md("wD:p2", f"{kind} / {model} / - / default")
+                self.fake.agents = [make_agent("wD:p2", name="manager", kind=kind, status="idle", workspace_id="wD")]
+                self.fake.panes["wD:p2"] = {
+                    "workspace_id": "wD",
+                    "procs": [{"pid": 1234, "argv": [kind, "--allow-all"], "cwd": "/"}],
+                }
+                path = self.write_request(manager="wD:p2")
+                state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+                self.assertEqual(state, "done", msg)
+                self.assertFalse(path.exists())
+                self.assertEqual(self.fake.started, [])
+                self.assertEqual([t for _, t in self.fake.prompts[:2]], ["/clear", f"/model {model}"])
+                self.assertIn("STATE.md", self.fake.prompts[2][1])
+
+    def test_known_matching_launch_model_skips_relaunch_and_slash_model(self) -> None:
+        self._write_state_md("wD:p2", "copilot / gemini-4-hydrogen / - / default")
+        self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD")]
+        self.fake.panes["wD:p2"] = {
+            "workspace_id": "wD",
+            "procs": [{"pid": 1234, "argv": ["copilot", "--model", "gemini-4-hydrogen", "--allow-all"], "cwd": "/"}],
+        }
+        path = self.write_request(manager="wD:p2")
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done", msg)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.fake.started, [])
+        self.assertEqual(len(self.fake.prompts), 2)
+        self.assertEqual(self.fake.prompts[0][1], "/clear")
+        self.assertIn("STATE.md", self.fake.prompts[1][1])
+
+    def test_unknown_launch_model_with_context_mismatch_still_relaunches(self) -> None:
+        self._write_state_md("wD:p2", "copilot / gemini-4-hydrogen / high / long")
+        self.fake.strict_names = True
+        self.fake.agents = [make_agent("wD:p2", name=None, status="idle", workspace_id="wD")]
+        self.fake.panes["wD:p2"] = {
+            "workspace_id": "wD",
+            "procs": [{"pid": 1234, "argv": ["copilot", "--allow-all"], "cwd": "/"}],
+        }
+        path = self.write_request(manager="wD:p2")
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done", msg)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.fake.prompts[0], ("wD:p2", "/exit"))
+        self.assertEqual(len(self.fake.started), 1)
+        extra = self.fake.started[0][self.fake.started[0].index("--") + 1:]
+        self.assertEqual(
+            extra,
+            ["--model", "gemini-4-hydrogen", "--context", "long_context", "--reasoning-effort", "high", "--allow-all"],
+        )
+
+    def test_codex_unknown_launch_model_and_explicit_model_switch(self) -> None:
+        self._write_state_md("wD:p2", "codex / gpt-6.2-sol / high / -")
+        self.fake.strict_names = True
+        self.fake.agents = [make_agent("wD:p2", name="manager", kind="codex", status="idle", workspace_id="wD")]
+        self.fake.panes["wD:p2"] = {
+            "workspace_id": "wD",
+            "procs": [{"pid": 1234, "argv": ["codex", "--dangerously-bypass-approvals-and-sandbox"], "cwd": "/"}],
+        }
+        # Plain request-clear with unknown codex launch_model must not exit/kill or send unsupported /model.
+        self.write_request(manager="wD:p2")
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done", msg)
+        self.assertIn("unverified", msg)
+        self.assertEqual(self.fake.started, [])
+        self.assertEqual([t for _, t in self.fake.prompts[:1]], ["/clear"])
+        self.assertEqual(len(self.fake.prompts), 2)
+
+        # Explicit --model on request-clear for codex (no /model <id>) still relaunches to switch model.
+        self.fake.prompts.clear()
+        self.write_request(manager="wD:p2", model="gpt-6.2-sol")
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done", msg)
+        self.assertEqual(self.fake.prompts[0], ("wD:p2", "/exit"))
+        self.assertEqual(len(self.fake.started), 1)
+        extra = self.fake.started[0][self.fake.started[0].index("--") + 1:]
+        self.assertIn("-m", extra)
+        self.assertEqual(extra[extra.index("-m") + 1], "gpt-6.2-sol")
+
+        # Known codex -c model= mismatch relaunches and strips the old -c model= flag.
+        self.fake.prompts.clear()
+        self.fake.started.clear()
+        self.fake.panes["wD:p2"]["procs"] = [{"pid": 1235, "argv": ["codex", "-c", "model=gpt-5.3", "--yolo"], "cwd": "/"}]
+        self.write_request(manager="wD:p2")
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done", msg)
+        extra = self.fake.started[0][self.fake.started[0].index("--") + 1:]
+        self.assertEqual(extra, ["-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=high", "--yolo"])
+
+    def test_choose_relaunch_agent_name_valid_lowercase_length_and_uniqueness(self) -> None:
+        cand = mod.choose_relaunch_agent_name(None, "wD:p2", {"manager"})
+        self.assertEqual(cand, "manager-wd-p2")
+        self.assertRegex(cand, mod.AGENT_NAME_RE)
+
+        long_a = mod.choose_relaunch_agent_name(None, "wWorkspaceVeryLongIdentifierAlpha:p1001", {"manager"})
+        long_b = mod.choose_relaunch_agent_name(None, "wWorkspaceVeryLongIdentifierAlpha:p1002", {"manager"})
+        for name in (long_a, long_b):
+            self.assertRegex(name, mod.AGENT_NAME_RE)
+            self.assertLessEqual(len(name), 32)
+        self.assertNotEqual(long_a, long_b)
+
+        max_pref = "a" * 32
+        alt = mod.choose_relaunch_agent_name(max_pref, "wD:p2", {max_pref})
+        self.assertRegex(alt, mod.AGENT_NAME_RE)
+        self.assertLessEqual(len(alt), 32)
+        self.assertNotEqual(alt, max_pref)
+
+        for raw in ("Manager-UPPER", "99-bad", "wD:p2", "___"):
+            sanitized = mod.choose_relaunch_agent_name(raw, "wD:p2", {"manager"})
+            self.assertRegex(sanitized, mod.AGENT_NAME_RE)
+            self.assertNotEqual(sanitized, "manager")
+
+        # Repeated relaunches do not chain -2-2-2.
+        nxt = mod.choose_relaunch_agent_name("manager-wd-p2-2", "wD:p2", {"manager-wd-p2", "manager-wd-p2-2"})
+        self.assertEqual(nxt, "manager-wd-p2-3")
+
+    def test_relaunch_avoids_lingering_idle_name_on_same_pane_and_active_idle_globally(self) -> None:
+        self._write_state_md("wD:p2", "copilot / gemini-4-hydrogen / - / default")
+        self.fake.strict_names = True
+        self.fake.keep_idle_on_exit = True
+        self.fake.agents = [
+            make_agent("wD:p2", name="manager", status="idle", workspace_id="wD"),
+            make_agent("w1:p1", name="manager-wd-p2", status="idle", workspace_id="w1"),
+            make_agent("w2:p1", name="manager-wd-p2-2", status="working", workspace_id="w2"),
+        ]
+        self.fake.panes["wD:p2"] = {
+            "workspace_id": "wD",
+            "procs": [{"pid": 1234, "argv": ["copilot", "--model", "gemini-4-carbon", "--allow-all"], "cwd": "/"}],
+        }
+        path = self.write_request(manager="wD:p2")
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done", msg)
+        self.assertFalse(path.exists())
+        self.assertEqual(len(self.fake.started), 1)
+        chosen = self.fake.started[0][2]
+        self.assertEqual(chosen, "manager-wd-p2-3")
+        self.assertRegex(chosen, mod.AGENT_NAME_RE)
+
+    def test_relaunch_retries_bounded_on_start_agent_name_conflict(self) -> None:
+        self._write_state_md("wD:p2", "copilot / gemini-4-hydrogen / - / default")
+        self.fake.strict_names = True
+        self.fake.agents = [make_agent("wD:p2", name=None, status="idle", workspace_id="wD")]
+        self.fake.panes["wD:p2"] = {
+            "workspace_id": "wD",
+            "procs": [{"pid": 1234, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}],
+        }
+        self.fake.start_errors = ["agent_name_taken", "agent_name_taken"]
+        self.write_request(manager="wD:p2")
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done", msg)
+        attempted = [call[2] for call in self.fake.started]
+        self.assertEqual(len(attempted), 3)
+        self.assertEqual(len(set(attempted)), 3)
+        for name in attempted:
+            self.assertRegex(name, mod.AGENT_NAME_RE)
+
+        # Exhausting all bounded retries marks request failed and stops at MAX_RELAUNCH_NAME_ATTEMPTS.
+        self.fake.started.clear()
+        self.fake.prompts.clear()
+        self.fake.agents = [make_agent("wD:p2", name=None, status="idle", workspace_id="wD")]
+        self.fake.panes["wD:p2"]["procs"] = [{"pid": 1235, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}]
+        self.fake.start_error = "agent_name_taken"
+        path = self.write_request(manager="wD:p2")
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "error")
+        self.assertIn("name conflict", msg)
+        self.assertEqual(len(self.fake.started), mod.MAX_RELAUNCH_NAME_ATTEMPTS)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["phase"], "failed")
+
+    def test_failed_relaunch_marks_failed_and_never_kills_manually_restarted_session(self) -> None:
+        for mode in ("clear", "relaunch"):
+            with self.subTest(mode=mode):
+                self.fake = FakeHerdr()
+                self.client = mod.HerdrClient(runner=self.fake.runner)
+                self._write_state_md("wD:p2", "copilot / gemini-4-hydrogen / - / default")
+                self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD")]
+                self.fake.panes["wD:p2"] = {
+                    "workspace_id": "wD",
+                    "procs": [{"pid": 1234, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}],
+                }
+                self.fake.start_error = "agent_kind_unavailable"
+                path = self.write_request(manager="wD:p2", mode=mode)
+                state, _ = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+                self.assertEqual(state, "error")
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["phase"], "failed")
+                self.assertIn("start_agent failed", saved.get("error", ""))
+
+                # User manually restarts a fresh session in wD:p2 within 10 minutes.
+                self.fake.start_error = ""
+                self.fake.prompts.clear()
+                self.fake.started.clear()
+                self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD")]
+                self.fake.panes["wD:p2"]["procs"] = [{"pid": 9999, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}]
+
+                for _ in range(3):
+                    self.assertEqual(mod.process_clear_request(self.client, self.orch_dir, lambda _s: None), ("none", ""))
+                self.assertEqual(self.fake.prompts, [])
+                self.assertEqual(self.fake.started, [])
+
+                # Once past TTL, the failed record is cleaned up silently without killing the session.
+                saved["failed_at"] = time.time() - mod.CLEAR_REQUEST_TTL - 5
+                path.write_text(json.dumps(saved), encoding="utf-8")
+                self.assertEqual(mod.process_clear_request(self.client, self.orch_dir, lambda _s: None), ("none", ""))
+                self.assertFalse(path.exists())
+                self.assertEqual(self.fake.prompts, [])
+
+    def test_interrupted_relaunching_phase_does_not_rekill_restarted_session(self) -> None:
+        self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD")]
+        path = self.write_request(
+            manager="wD:p2",
+            phase="relaunching",
+            pane_id="wD:p2",
+            relaunch_pid=99999999,
+            relaunch_started_at=time.time() - 5,
+        )
+        with mock.patch.object(mod, "_pid_alive", return_value=False):
+            state, _ = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "error")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["phase"], "failed")
+        self.assertEqual(self.fake.prompts, [])
+        self.assertEqual(mod.process_clear_request(self.client, self.orch_dir, lambda _s: None), ("none", ""))
+        self.assertEqual(self.fake.prompts, [])
+
+        # A live foreign watcher PID within lease is treated as in-progress without clobbering.
+        path = self.write_request(
+            manager="wD:p2",
+            phase="relaunching",
+            pane_id="wD:p2",
+            relaunch_pid=os.getpid() + 1,
+            relaunch_started_at=time.time() - 5,
+        )
+        with mock.patch.object(mod, "_pid_alive", return_value=True):
+            state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "waiting")
+        self.assertIn("in progress", msg)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["phase"], "relaunching")
+        self.assertEqual(self.fake.prompts, [])
+
+    def test_relaunch_pre_send_exit_error_reverts_to_requested(self) -> None:
+        self._write_state_md("wD:p2", "copilot / gemini-4-hydrogen / - / default")
+        self.fake.strict_names = True
+        self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD")]
+        self.fake.panes["wD:p2"] = {
+            "workspace_id": "wD",
+            "procs": [{"pid": 1234, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}],
+        }
+        self.fake.prompt_error = {"code": "agent_blocked", "message": "blocked"}
+        path = self.write_request(manager="wD:p2", phase="requested")
+        state, _ = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "error")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["phase"], "requested")
+
+        # Once the transient pre-send block clears, the request can still complete.
+        self.fake.prompt_error = None
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done", msg)
+        self.assertFalse(path.exists())
+
+    def test_failed_relaunch_after_start_not_ready_or_stuck_exit_never_rekills(self) -> None:
+        # Case 1: start_agent launches a new agent that blocks on an unknown startup dialog.
+        self._write_state_md("wD:p2", "copilot / gemini-4-hydrogen / - / default")
+        self.fake.strict_names = True
+        self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD")]
+        self.fake.panes["wD:p2"] = {
+            "workspace_id": "wD",
+            "procs": [{"pid": 1234, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}],
+        }
+        self.fake.start_status = "blocked"
+        self.fake.reads["wD:p2"] = "│ Allow unknown MCP tool? │\n│ ❯ 1. Yes │"
+        path = self.write_request(manager="wD:p2", phase="requested")
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "error")
+        self.assertIn("not ready", msg)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["phase"], "failed")
+
+        # User resolves the dialog manually -> new agent becomes idle -> watcher must NOT kill it.
+        self.fake.agents[0]["agent_status"] = "idle"
+        self.fake.prompts.clear()
+        self.assertEqual(mod.process_clear_request(self.client, self.orch_dir, lambda _s: None), ("none", ""))
+        self.assertEqual(self.fake.prompts, [])
+
+        # Case 2: /exit is sent, pane does not return to idle shell in time -> marked failed, never re-kills.
+        self.fake = FakeHerdr()
+        self.client = mod.HerdrClient(runner=self.fake.runner)
+        self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD")]
+        self.fake.panes["wD:p2"] = {
+            "workspace_id": "wD",
+            "procs": [{"pid": 1234, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}],
+        }
+        # Keep procs non-empty even after /exit to simulate a slow-exiting CLI.
+        orig_runner = self.fake.runner
+        def slow_exit_runner(cmd: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            res = orig_runner(cmd, timeout)
+            if "/exit" in cmd:
+                self.fake.panes["wD:p2"]["procs"] = [{"pid": 1234, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}]
+            return res
+        self.client = mod.HerdrClient(runner=slow_exit_runner)
+        path = self.write_request(manager="wD:p2", phase="requested")
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "error")
+        self.assertIn("idle shell", msg)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["phase"], "failed")
+
+        # User restarts a new session -> next poll must be a no-op.
+        self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD")]
+        self.fake.prompts.clear()
+        self.assertEqual(mod.process_clear_request(self.client, self.orch_dir, lambda _s: None), ("none", ""))
+        self.assertEqual(self.fake.prompts, [])
+
+    def test_concurrent_request_before_pre_exit_cas_aborts_without_sending_exit(self) -> None:
+        self._write_state_md("wD:p2", "copilot / gemini-4-hydrogen / - / default")
+        self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD")]
+        self.fake.panes["wD:p2"] = {
+            "workspace_id": "wD",
+            "procs": [{"pid": 1234, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}],
+        }
+        path = self.write_request(request_id="req-old", manager="wD:p2", phase="requested")
+        orig_pinfo = self.client.pane_process_info
+        def race_pinfo(pane_id: str) -> dict[str, Any]:
+            info = orig_pinfo(pane_id)
+            mod._write_clear_request(self.orch_dir, {
+                "request_id": "req-new",
+                "manager": "wD:p2",
+                "requested_at": time.time(),
+                "phase": "requested",
+                "mode": "clear",
+            })
+            return info
+        with mock.patch.object(self.client, "pane_process_info", side_effect=race_pinfo):
+            state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "waiting")
+        self.assertIn("superseded", msg)
+        self.assertEqual(self.fake.prompts, [])
+        disk = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((disk["request_id"], disk["phase"]), ("req-new", "requested"))
+
+    def test_watch_resumes_wakeups_after_failed_relaunch(self) -> None:
+        self._write_state_md("wD:p2", "copilot / gemini-4-hydrogen / - / default")
+        self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD", state_change_seq=1)]
+        self.fake.panes["wD:p2"] = {
+            "workspace_id": "wD",
+            "procs": [{"pid": 1234, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}],
+        }
+        self.fake.start_error = "agent_kind_unavailable"
+        self.fake.advance_on_prompt = True
+        self.write_request(manager="wD:p2", phase="requested")
+        event = mod.WatchEvent("", "completed", "worker", "wD:p3", "working", "done")
+        fake_watcher = mock.Mock()
+        fake_watcher.poll_once.side_effect = [[event]]
+        # After start_agent fails, simulate the user manually restarting the manager before the next poll.
+        self.fake.on_start_agent = lambda _args: self.fake.agents.append(
+            make_agent("wD:p2", name="manager", status="idle", workspace_id="wD", state_change_seq=2)
+        )
+        args = mod.build_parser().parse_args([
+            "watch", "--orch-dir", str(self.orch_dir), "--once", "--notify", "wD:p2",
+            "--interval", "0.05", "--timeout-sec", "3", "--quiet", "--no-log",
+        ])
+        with mock.patch.object(mod, "OrchWatcher", return_value=fake_watcher), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mod.cmd_watch(args, self.client), 0)
+        # Exactly one /exit (from the failed relaunch), then the wakeup digest delivered to the restarted session.
+        self.assertEqual([t for _, t in self.fake.prompts if t == "/exit"], ["/exit"])
+        self.assertTrue(any("COMPLETED worker" in t for _, t in self.fake.prompts))
+
+    def test_concurrent_new_request_not_overwritten_or_deleted_on_failure_or_success(self) -> None:
+        self._write_state_md("wD:p2", "copilot / gemini-4-hydrogen / - / default")
+
+        def write_new_req(req_id: str) -> dict[str, Any]:
+            payload = {
+                "request_id": req_id,
+                "manager": "wD:p2",
+                "requested_at": time.time(),
+                "reason": "concurrent-new",
+                "phase": "requested",
+                "mode": "clear",
+            }
+            mod._write_clear_request(self.orch_dir, payload)
+            return payload
+
+        # 1. Relaunch failure must not overwrite concurrent Request B with phase="failed".
+        self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD")]
+        self.fake.panes["wD:p2"] = {
+            "workspace_id": "wD",
+            "procs": [{"pid": 1234, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}],
+        }
+        self.fake.start_error = "agent_kind_unavailable"
+        self.fake.on_start_agent = lambda _args: write_new_req("req-B-fail")
+        path = self.write_request(request_id="req-A-fail", manager="wD:p2", mode="clear")
+        state, _ = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "error")
+        disk = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((disk["request_id"], disk["phase"]), ("req-B-fail", "requested"))
+
+        # 2. Relaunch-only success must not delete concurrent Request B.
+        self.fake.start_error = ""
+        self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD")]
+        self.fake.panes["wD:p2"]["procs"] = [{"pid": 1235, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}]
+        self.fake.on_start_agent = lambda _args: write_new_req("req-B-relaunch-ok")
+        path = self.write_request(request_id="req-A-relaunch-ok", manager="wD:p2", mode="relaunch")
+        state, _ = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done")
+        disk = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((disk["request_id"], disk["phase"]), ("req-B-relaunch-ok", "requested"))
+
+        # 3. Clear resume completion must not delete concurrent Request B.
+        self.fake.on_start_agent = None
+        self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD")]
+        self.fake.panes["wD:p2"]["procs"] = [{"pid": 1236, "argv": ["copilot", "--model", "gemini-4-hydrogen"], "cwd": "/"}]
+        self.fake.on_prompt = lambda _target, text: write_new_req("req-B-clear-ok") if "STATE.md" in text else None
+        path = self.write_request(request_id="req-A-clear-ok", manager="wD:p2", mode="clear")
+        state, _ = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done")
+        disk = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((disk["request_id"], disk["phase"]), ("req-B-clear-ok", "requested"))
+
+    def test_relaunched_resume_retry_uses_recorded_pane_id_after_name_change(self) -> None:
+        self._write_state_md("wD:p2", "copilot / gemini-4-hydrogen / - / default")
+        self.fake.strict_names = True
+        self.fake.keep_idle_on_exit = True
+        self.fake.agents = [make_agent("wD:p2", name="manager", status="idle", workspace_id="wD")]
+        self.fake.panes["wD:p2"] = {
+            "workspace_id": "wD",
+            "procs": [{"pid": 1234, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}],
+        }
+        # Fail only the resume prompt (allow /exit), so phase="relaunched" is persisted.
+        def fail_resume(_target: str, text: str) -> None:
+            self.fake.prompt_error = {"code": "timeout", "message": "resume timed out"} if "STATE.md" in text else None
+        self.fake.on_prompt = fail_resume
+        path = self.write_request(manager="manager")
+        state, _ = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "error")
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((saved["phase"], saved["pane_id"], saved["agent_name"]), ("relaunched", "wD:p2", "manager-wd-p2"))
+
+        # Even if another pane later claims the old "manager" name, retry targets wD:p2 without relaunching again.
+        self.fake.on_prompt = None
+        self.fake.prompt_error = None
+        self.fake.agents.append(make_agent("w9:p9", name="manager", status="idle", workspace_id="w9"))
+        self.fake.started.clear()
+        self.fake.prompts.clear()
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done", msg)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.fake.started, [])
+        self.assertEqual(len(self.fake.prompts), 1)
+        self.assertEqual(self.fake.prompts[0][0], "wD:p2")
+        self.assertIn("STATE.md", self.fake.prompts[0][1])
 
 
 class OrchWatchUnitTests(unittest.TestCase):
