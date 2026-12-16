@@ -83,6 +83,12 @@ class FakeHerdr:
         self.keep_idle_on_exit = False
         self.on_start_agent: Any = None
         self.on_prompt: Any = None
+        self.on_send_keys: Any = None
+        self.read_queue: dict[str, list[str]] = {}
+        self.sent_texts: list[tuple[str, str]] = []
+        self.send_text_error: str = ""
+        self.send_keys_error: str = ""
+        self.notifications: list[list[str]] = []
         self.closed: list[str] = []
 
     def _pane_cmd(self, cmd: Sequence[str], args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -128,6 +134,13 @@ class FakeHerdr:
             if "C-c" in args[3:]:
                 self.panes[pid]["procs"] = []
             return ok({"type": "ok"})
+        if op == "send-text":
+            pid, text = args[2], args[3]
+            if self.send_text_error:
+                err = {"error": {"code": self.send_text_error, "message": self.send_text_error}}
+                return subprocess.CompletedProcess(cmd, 1, "", json.dumps(err))
+            self.sent_texts.append((pid, text))
+            return ok({"type": "ok"})
         return subprocess.CompletedProcess(cmd, 2, "", f"unexpected cmd: {cmd}")
 
     def runner(self, cmd: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
@@ -157,6 +170,10 @@ class FakeHerdr:
                     err = {"error": {"code": "agent_not_idle", "message": "use visible for active pane"}}
                     return subprocess.CompletedProcess(cmd, 1, "", json.dumps(err))
             name = agent.get("name") if agent else target
+            for key in (target, name):
+                q = self.read_queue.get(key)
+                if q:
+                    return subprocess.CompletedProcess(cmd, 0, q.pop(0), "")
             return subprocess.CompletedProcess(cmd, 0, self.reads.get(target, self.reads.get(name, "")), "")
 
         if args[:2] == ["agent", "prompt"]:
@@ -210,9 +227,19 @@ class FakeHerdr:
 
         if args[:2] == ["agent", "send-keys"]:
             self.keys.append(args[2:])
+            if self.send_keys_error:
+                err = {"error": {"code": self.send_keys_error, "message": self.send_keys_error}}
+                return subprocess.CompletedProcess(cmd, 1, "", json.dumps(err))
+            if self.on_send_keys is not None:
+                self.on_send_keys(args[2], args[3:])
             agent = next(a for a in self.agents if a.get("name") == args[2] or a["pane_id"] == args[2])
-            agent["agent_status"] = "idle"
+            if agent["agent_status"] == "blocked":
+                agent["agent_status"] = "idle"
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"type": "ok"}}), "")
+
+        if args[:2] == ["notification", "show"]:
+            self.notifications.append(args[2:])
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"type": "notification_show", "shown": True}}), "")
 
         if args[:1] in (["pane"], ["tab"]):
             return self._pane_cmd(cmd, args)
@@ -377,6 +404,791 @@ class ManagerWakeupSafetyTests(unittest.TestCase):
         for ts in (0.0, 30.0, 60.0):
             self.assertFalse(mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=ts)[0])
         self.assertEqual(self.fake.prompts, [])
+
+
+COPILOT_ENV_MODAL = (
+    " Select environment\n"
+    " ❯ This computer\n"
+    "   GitHub Cloud\n"
+    " ↑/↓ navigate · enter select · ctrl+o manage environments · esc cancel\n"
+)
+
+
+def _copilot_screen(body: str) -> str:
+    return (
+        " ● Previous reply.\n"
+        " ~/repo [⎇ main]  Run on: This computer ctrl+e change environment  Session: 1 AIC used\n"
+        "────────────────────────────────────────\n"
+        f"❯ {body}\n"
+        "────────────────────────────────────────\n"
+        " ← open sidebar · Interactive · Allow All\n"
+    )
+
+
+def _claude_screen(body: str, *, boxed: bool = False) -> str:
+    if boxed:
+        return (
+            "╭──────────────────────────────────────╮\n"
+            f"│ > {body:<34} │\n"
+            "╰──────────────────────────────────────╯\n"
+            "  ? for shortcuts\n"
+        )
+    return (
+        "────────────────────────────────────────\n"
+        f"❯ {body}\n"
+        "────────────────────────────────────────\n"
+        "  ⏵⏵ bypass permissions on · ? for shortcuts\n"
+    )
+
+
+def _codex_screen(body: str) -> str:
+    return (
+        "• Finished the task.\n\n"
+        f"› {body}\n"
+        "  GPT-6-Sol high Fast · ~/project · Review\n"
+        "  ← for agents · ? for shortcuts\n"
+    )
+
+
+class UserTypingGuardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="orch-typing-test-"))
+        self.orch_dir = (self.tmp / ".orch").resolve()
+        self.orch_dir.mkdir(parents=True)
+        self.state = self.orch_dir / "STATE.md"
+        self.fake = FakeHerdr()
+        self.client = mod.HerdrClient(runner=self.fake.runner)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def done_event(self, task_id: str = "T-01") -> Any:
+        return mod.WatchEvent("", "completed", "worker-1", "w1:p2", "working", "done", task_id=task_id)
+
+    def test_placeholders_and_ghost_suggestions_count_as_empty_across_clis(self) -> None:
+        cases = [
+            ("copilot", (FIXTURES / "copilot-done.txt").read_text(encoding="utf-8")),
+            ("copilot", _copilot_screen("Type @ to mention files, # for issues/PRs, / for commands, or ? for shortcuts")),
+            ("copilot", _copilot_screen("\x1b[2mRun the unit tests\x1b[0m")),
+            ("copilot", _copilot_screen("\x1b[7mT\x1b[27m\x1b[2mype @ to mention files\x1b[0m")),
+            ("claude", _claude_screen('Try "fix typecheck errors"')),
+            ("claude", _claude_screen("", boxed=True)),
+            ("claude", _claude_screen("\x1b[7mR\x1b[27m\x1b[2mun tests  ↵ send\x1b[0m")),
+            ("claude", _claude_screen("\x1b[90mcommit these changes\x1b[0m")),
+            ("codex", (FIXTURES / "codex-done.txt").read_text(encoding="utf-8")),
+            ("codex", _codex_screen("Explain this codebase")),
+            ("codex", _codex_screen("\x1b[2mRefactor the retry loop in watch.py\x1b[0m")),
+            ("codex", _codex_screen("\x1b[7mA\x1b[27m\x1b[38;5;244msk custom repo question\x1b[0m")),
+        ]
+        for kind, screen in cases:
+            with self.subTest(kind=kind, sample=screen[:60]):
+                cs = mod.extract_composer_state(screen, kind=kind)
+                self.assertTrue(cs.found)
+                self.assertFalse(cs.has_text, msg=f"false positive on placeholder: {cs}")
+                self.assertEqual(cs.fingerprint, "composer:empty")
+
+        # Rotating Codex placeholders across Read 1 -> Read 2 must deliver immediately (zero false deferral).
+        self.fake.agents = [make_agent("w1:p1", name="manager", kind="codex", status="idle")]
+        self.fake.read_queue["manager"] = [
+            _codex_screen("\x1b[2mExplain this codebase\x1b[0m"),
+            _codex_screen("\x1b[2mSummarize recent commits\x1b[0m"),
+        ]
+        pending = [self.done_event()]
+        gate = mod.NotifyGate()
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0)
+        self.assertEqual(len(self.fake.prompts), 1)
+
+        # Real user drafts (including single char under cursor and inline ghost completion) must be non-empty.
+        non_empty_cases = [
+            ("copilot", _copilot_screen("fix ")),
+            ("copilot", _copilot_screen("fix \x1b[2mthe bug\x1b[0m")),
+            ("copilot", _copilot_screen("\x1b[7ma\x1b[27m")),
+            ("claude", _claude_screen("check T-28", boxed=True)),
+            ("claude", _claude_screen('Try "half-typed')),
+            ("codex", _codex_screen("Ask Codex")),
+            ("codex", _codex_screen("first line\n  second line")),
+        ]
+        for kind, screen in non_empty_cases:
+            with self.subTest(non_empty=kind, sample=screen[:60]):
+                cs = mod.extract_composer_state(screen, kind=kind)
+                self.assertTrue(cs.found)
+                self.assertTrue(cs.has_text, msg=f"missed real user draft: {cs}")
+
+    def test_empty_stable_input_delivers_immediately(self) -> None:
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="idle", state_change_seq=1)]
+        self.fake.reads["manager"] = _copilot_screen("")
+        gate = mod.NotifyGate()
+        pending = [self.done_event()]
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=1.0)
+        self.assertEqual(len(self.fake.prompts), 1)
+        self.assertIn("COMPLETED worker-1", self.fake.prompts[0][1])
+
+    def test_non_empty_and_actively_typing_user_never_interrupted_then_delivers(self) -> None:
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="idle", state_change_seq=1)]
+        gate = mod.NotifyGate()
+        pending = [self.done_event()]
+
+        # User keeps typing across 400s (> draft_idle_sec=10s): draft changes every check -> never stashed/interrupted!
+        for step, ts in enumerate((0.0, 2.0, 6.0, 12.0, 20.0, 30.0)):
+            self.fake.reads["manager"] = _copilot_screen(f"draft part {step}")
+            ok, _reason = mod.try_notify_manager(
+                self.client, "manager", pending, self.state, gate, now=ts, quiet_sec=2.0, draft_idle_sec=10.0,
+            )
+            self.assertFalse(ok)
+        self.assertEqual(self.fake.prompts, [])
+        self.assertEqual(self.fake.keys, [])
+        self.assertEqual(len(pending), 1)
+
+        # User clears their draft at t=40: still defers during quiet_sec=2.0.
+        self.fake.reads["manager"] = _copilot_screen("")
+        ok, reason = mod.try_notify_manager(
+            self.client, "manager", pending, self.state, gate, now=40.0, quiet_sec=2.0, draft_idle_sec=10.0,
+        )
+        self.assertFalse(ok)
+        self.assertIn("quiet period", reason)
+        self.assertEqual(self.fake.prompts, [])
+
+        # Once quiet period passes (t=42.5) with empty stable box, queued wakeup is delivered and confirmed.
+        mod.try_notify_manager(
+            self.client, "manager", pending, self.state, gate, now=42.5, quiet_sec=2.0, draft_idle_sec=10.0,
+        )
+        self.assertEqual(len(self.fake.prompts), 1)
+        self.fake.agents[0]["state_change_seq"] = 2
+        self.fake.agents[0]["agent_status"] = "working"
+        self.assertTrue(mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=43.0)[0])
+        self.assertEqual(pending, [])
+
+    def test_changing_input_during_pre_send_recheck_defers(self) -> None:
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="idle")]
+        # Read 1 sees empty composer; Read 2 (right before send) sees user just started typing.
+        self.fake.read_queue["manager"] = [_copilot_screen(""), _copilot_screen("w")]
+        gate = mod.NotifyGate()
+        pending = [self.done_event()]
+        ok, reason = mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0)
+        self.assertFalse(ok)
+        self.assertIn("started typing", reason)
+        self.assertEqual(self.fake.prompts, [])
+        self.assertEqual(len(pending), 1)
+
+    def _install_copilot_clear_handler(self, target: str = "manager") -> None:
+        def handle(_t: str, keys: list[str]) -> None:
+            agent = next(a for a in self.fake.agents if a.get("name") == target or a["pane_id"] == target)
+            if "ctrl+e" in keys:
+                # Real Copilot CLI 1.0.127: ctrl+e opens the change-environment modal and swallows later keys.
+                agent["agent_status"] = "blocked"
+                self.fake.reads[target] = COPILOT_ENV_MODAL
+                return
+            if agent["agent_status"] == "idle" and ("ctrl+k" in keys or "ctrl+u" in keys):
+                self.fake.reads[target] = _copilot_screen("")
+        self.fake.on_send_keys = handle
+
+    def test_abandoned_draft_stashed_delivered_and_restored_without_enter(self) -> None:
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="idle", state_change_seq=1)]
+        draft_text = "please inspect T-28 logs carefully"
+        self.fake.reads["manager"] = _copilot_screen(draft_text)
+        self._install_copilot_clear_handler("manager")
+        gate = mod.NotifyGate()
+        pending = [self.done_event()]
+
+        # t=0: first observation of draft -> defers.
+        ok, _ = mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0, draft_idle_sec=300.0)
+        self.assertFalse(ok)
+        self.assertEqual(self.fake.prompts, [])
+
+        # t=100: still below 300s -> defers, does not stash or clear.
+        ok, _ = mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=100.0, draft_idle_sec=300.0)
+        self.assertFalse(ok)
+        self.assertEqual(self.fake.prompts, [])
+        self.assertEqual(self.fake.keys, [])
+
+        # t=305: unchanged >= 300s -> saves exact draft, clears with ctrl+a/ctrl+k (never ctrl+e), verifies empty, delivers.
+        ok, reason = mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=305.0, draft_idle_sec=300.0)
+        self.assertFalse(ok)
+        self.assertIn("stashed idle draft", reason)
+        self.assertEqual(self.fake.keys, [["manager", "ctrl+a", "ctrl+k"]])
+        self.assertNotIn("ctrl+e", [k for call in self.fake.keys for k in call])
+        self.assertEqual(len(self.fake.prompts), 1)
+        draft_files = list((self.orch_dir / "drafts").glob("*.txt"))
+        self.assertEqual(len(draft_files), 1)
+        self.assertEqual(draft_files[0].read_text(encoding="utf-8"), draft_text)
+        self.assertIn(draft_files[0].as_posix(), self.fake.prompts[0][1])
+        self.assertIn("will be restored", self.fake.prompts[0][1])
+        self.assertIsNotNone(gate.input_guard.stashed_draft)
+
+        # Manager works on wakeup and confirms delivery.
+        self.fake.agents[0].update(agent_status="working", state_change_seq=2)
+        self.assertTrue(mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=306.0)[0])
+        self.assertEqual(pending, [])
+
+        # While manager is still working, restore does not fire.
+        self.assertEqual(mod.try_restore_stashed_draft(self.client, gate.input_guard), (False, ""))
+        self.assertEqual(self.fake.sent_texts, [])
+
+        # Manager returns to idle with empty box -> draft is typed back via pane send-text WITHOUT Enter.
+        self.fake.agents[0]["agent_status"] = "idle"
+        restored, msg = mod.try_restore_stashed_draft(self.client, gate.input_guard)
+        self.assertTrue(restored, msg)
+        self.assertEqual(self.fake.sent_texts, [("w1:p1", draft_text)])
+        self.assertEqual(len(self.fake.prompts), 1)  # no Enter / prompt submission on restore
+        self.assertIsNone(gate.input_guard.stashed_draft)
+
+    def test_multiline_abandoned_draft_restores_with_ctrl_j_never_raw_newline(self) -> None:
+        self.fake.agents = [make_agent("w1:p1", name="manager", kind="codex", status="idle", state_change_seq=1)]
+        self.fake.reads["manager"] = _codex_screen("line one\n  line two")
+        self.fake.on_send_keys = lambda _t, keys: (
+            self.fake.reads.__setitem__("manager", _codex_screen(""))
+            if "ctrl+k" in keys else None
+        )
+        gate = mod.NotifyGate()
+        pending = [self.done_event()]
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0, draft_idle_sec=60.0)
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=65.0, draft_idle_sec=60.0)
+        self.assertNotIn("ctrl+e", [k for call in self.fake.keys for k in call])
+        self.assertEqual(len(self.fake.prompts), 1)
+        self.fake.agents[0].update(agent_status="working", state_change_seq=2)
+        self.assertTrue(mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=66.0)[0])
+
+        self.fake.agents[0]["agent_status"] = "idle"
+        self.fake.keys.clear()
+        restored, msg = mod.try_restore_stashed_draft(self.client, gate.input_guard)
+        self.assertTrue(restored, msg)
+        self.assertEqual(self.fake.sent_texts, [("w1:p1", "line one"), ("w1:p1", "line two")])
+        self.assertEqual(self.fake.keys, [["w1:p1", "ctrl+j"]])
+
+    def test_restore_failure_keeps_draft_file_and_logs(self) -> None:
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="idle", state_change_seq=1)]
+        draft_text = "do not lose this draft"
+        self.fake.reads["manager"] = _copilot_screen(draft_text)
+        self._install_copilot_clear_handler("manager")
+        gate = mod.NotifyGate()
+        pending = [self.done_event()]
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0, draft_idle_sec=30.0)
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=35.0, draft_idle_sec=30.0)
+        draft_path = gate.input_guard.stashed_draft.path
+        self.assertTrue(draft_path.is_file())
+
+        self.fake.send_text_error = "pane_send_failed"
+        restored, msg = mod.try_restore_stashed_draft(self.client, gate.input_guard)
+        self.assertFalse(restored)
+        self.assertIn("failed to restore", msg)
+        self.assertIn(draft_path.as_posix(), msg)
+        self.assertTrue(draft_path.is_file())
+        self.assertEqual(draft_path.read_text(encoding="utf-8"), draft_text)
+
+    def test_unreliable_or_unclearable_draft_falls_back_to_waiting_and_herdr_notification_once(self) -> None:
+        # Case A: collapsed paste token -> cannot read full draft reliably -> no clear keys, raises Herdr notification once.
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="idle")]
+        self.fake.reads["manager"] = _copilot_screen("[Pasted text #1 +15 lines] review this")
+        gate = mod.NotifyGate()
+        pending = [self.done_event()]
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0, draft_idle_sec=60.0)
+        ok, reason = mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=65.0, draft_idle_sec=60.0)
+        self.assertFalse(ok)
+        self.assertIn("non-input alert", reason)
+        self.assertEqual(self.fake.keys, [])
+        self.assertEqual(self.fake.prompts, [])
+        self.assertEqual(len(self.fake.notifications), 1)
+        self.assertIn("1 pending orch event", " ".join(self.fake.notifications[0]))
+
+        # Subsequent polls stay silent and do not spam notifications; once box is empty, wakeup delivers.
+        self.assertEqual(
+            mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=80.0, draft_idle_sec=60.0),
+            (False, ""),
+        )
+        self.assertEqual(len(self.fake.notifications), 1)
+        self.fake.reads["manager"] = _copilot_screen("")
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=95.0, quiet_sec=2.0, draft_idle_sec=60.0)
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=98.0, quiet_sec=2.0, draft_idle_sec=60.0)
+        self.assertEqual(len(self.fake.prompts), 1)
+
+        # Case B: clear keys fail to empty the box (e.g. Vim normal mode) -> draft saved once, alert once, no injection.
+        self.fake = FakeHerdr()
+        self.client = mod.HerdrClient(runner=self.fake.runner)
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="idle")]
+        self.fake.reads["manager"] = _copilot_screen("stuck in vim mode")
+        gate = mod.NotifyGate()
+        pending = [self.done_event()]
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0, draft_idle_sec=60.0)
+        ok, reason = mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=65.0, draft_idle_sec=60.0)
+        self.assertFalse(ok)
+        self.assertIn("non-input alert", reason)
+        self.assertEqual(self.fake.prompts, [])
+        self.assertEqual(len(self.fake.notifications), 1)
+        saved_count = len(list((self.orch_dir / "drafts").glob("*.txt")))
+        self.assertEqual(saved_count, 1)
+        # Next poll must not duplicate draft files, keys, or notifications.
+        self.assertEqual(
+            mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=80.0, draft_idle_sec=60.0),
+            (False, ""),
+        )
+        self.assertEqual(len(list((self.orch_dir / "drafts").glob("*.txt"))), saved_count)
+        self.assertEqual(len(self.fake.notifications), 1)
+
+    def test_clear_and_resume_paths_guarded_against_user_typing(self) -> None:
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="idle")]
+        req_path = self.orch_dir / mod.CLEAR_REQUEST
+        req_path.write_text(
+            json.dumps({"manager": "manager", "requested_at": time.time() - 10, "phase": "requested"}),
+            encoding="utf-8",
+        )
+        guard = mod.InputGuardState()
+
+        # 1. User typing before /clear -> deferred; /clear not sent.
+        self.fake.reads["manager"] = _copilot_screen("wait before clearing")
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None, input_guard=guard, now=0.0)
+        self.assertEqual(state, "waiting")
+        self.assertIn("deferred", msg)
+        self.assertEqual(self.fake.prompts, [])
+
+        # 2. User clears draft; after quiet period, /clear runs, THEN user starts typing during post-/clear wait -> resume deferred!
+        self.fake.reads["manager"] = _copilot_screen("")
+        mod.process_clear_request(self.client, self.orch_dir, lambda _s: None, input_guard=guard, now=2.0, quiet_sec=2.0)
+        self.assertEqual(self.fake.prompts, [])  # still in quiet period
+
+        self.fake.on_prompt = lambda _t, text: (
+            self.fake.reads.__setitem__("manager", _copilot_screen("user typed after clear"))
+            if text == "/clear" else None
+        )
+        state, msg = mod.process_clear_request(
+            self.client, self.orch_dir, lambda _s: None, input_guard=guard, now=5.0, quiet_sec=2.0,
+        )
+        self.assertEqual(state, "waiting")
+        self.assertIn("clear resume deferred", msg)
+        self.assertEqual(self.fake.prompts, [("manager", "/clear")])
+        self.assertEqual(json.loads(req_path.read_text(encoding="utf-8"))["phase"], "cleared")
+
+        # 3. User finishes/clears input -> only resume prompt is sent (never clears twice).
+        self.fake.on_prompt = None
+        self.fake.reads["manager"] = _copilot_screen("")
+        mod.process_clear_request(self.client, self.orch_dir, lambda _s: None, input_guard=guard, now=8.0, quiet_sec=2.0)
+        state, msg = mod.process_clear_request(
+            self.client, self.orch_dir, lambda _s: None, input_guard=guard, now=11.0, quiet_sec=2.0,
+        )
+        self.assertEqual(state, "done", msg)
+        self.assertFalse(req_path.exists())
+        self.assertEqual(len(self.fake.prompts), 2)
+        self.assertIn("STATE.md", self.fake.prompts[1][1])
+
+        # 4. Manual `resume` subcommand refuses to splice into non-empty composer unless --force.
+        self.fake.reads["manager"] = _copilot_screen("partial manual prompt")
+        args = mod.build_parser().parse_args(["resume", "manager", "--orch-dir", str(self.orch_dir)])
+        with self.assertRaises(mod.HerdrError) as raised, contextlib.redirect_stderr(io.StringIO()):
+            mod.cmd_resume(args, self.client)
+        self.assertEqual(raised.exception.code, "target_composing")
+
+    def test_watch_cli_parses_draft_idle_sec_flag(self) -> None:
+        args = mod.build_parser().parse_args(["watch", "--orch-dir", str(self.orch_dir), "--draft-idle-sec", "180"])
+        self.assertEqual(args.draft_idle_sec, 180.0)
+        default_args = mod.build_parser().parse_args(["watch", "--orch-dir", str(self.orch_dir)])
+        self.assertEqual(default_args.draft_idle_sec, 300.0)
+
+    def test_watch_loop_stashes_delivers_and_restores_abandoned_draft(self) -> None:
+        draft_text = "follow up on metrics"
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="idle", state_change_seq=1)]
+        self.fake.reads["manager"] = _copilot_screen(draft_text)
+        self.fake.advance_on_prompt = True
+        self._install_copilot_clear_handler("manager")
+        event = self.done_event("T-29")
+        fake_watcher = mock.Mock()
+        polls = {"n": 0}
+        def poll_once(*_a: Any, **_kw: Any) -> list[Any]:
+            polls["n"] += 1
+            if polls["n"] == 1:
+                return [event]
+            # After wakeup prompt moved manager to working, simulate manager finishing turn and returning to idle.
+            if self.fake.prompts and self.fake.agents[0]["agent_status"] == "working":
+                self.fake.agents[0]["agent_status"] = "idle"
+            return []
+        fake_watcher.poll_once.side_effect = poll_once
+        args = mod.build_parser().parse_args([
+            "watch", "--orch-dir", str(self.orch_dir), "--notify", "manager",
+            "--draft-idle-sec", "0.25", "--interval", "0.2", "--timeout-sec", "2.0",
+            "--no-log", "--quiet",
+        ])
+        with (mock.patch.object(mod, "OrchWatcher", return_value=fake_watcher),
+              mock.patch.object(mod, "DEFAULT_INPUT_RECHECK_SEC", 0.0),
+              contextlib.redirect_stdout(io.StringIO())):
+            rc = mod.cmd_watch(args, self.client)
+        self.assertEqual(rc, 124)  # daemon runs until timeout after completing stash->deliver->restore
+        self.assertNotIn("ctrl+e", [k for call in self.fake.keys for k in call])
+        self.assertEqual(len(self.fake.prompts), 1)
+        self.assertIn("drafts/", self.fake.prompts[0][1])
+        self.assertEqual(self.fake.sent_texts, [("w1:p1", draft_text)])
+        draft_files = list((self.orch_dir / "drafts").glob("*.txt"))
+        self.assertEqual(len(draft_files), 1)
+        self.assertEqual(draft_files[0].read_text(encoding="utf-8"), draft_text)
+
+    def test_clear_keys_opening_modal_or_unrecognized_screen_aborts_without_stash_or_duplicate(self) -> None:
+        # Subcase 1: clear keys open a modal (pane becomes blocked with modal footer).
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="idle", state_change_seq=1)]
+        self.fake.reads["manager"] = _copilot_screen("hello world draft")
+        def open_modal(_t: str, _keys: list[str]) -> None:
+            self.fake.agents[0]["agent_status"] = "blocked"
+            self.fake.reads["manager"] = COPILOT_ENV_MODAL
+        self.fake.on_send_keys = open_modal
+        gate = mod.NotifyGate()
+        pending = [self.done_event()]
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0, draft_idle_sec=30.0)
+        ok, reason = mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=35.0, draft_idle_sec=30.0)
+        self.assertFalse(ok)
+        self.assertIn("non-input alert", reason)
+        # Must abort immediately after the first key sequence (no fallback keys sent into the modal!).
+        self.assertEqual(len(self.fake.keys), 1)
+        self.assertEqual(self.fake.prompts, [])
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(gate.input_guard.stashed_drafts, [])
+        self.assertEqual(len(self.fake.notifications), 1)
+
+        # User presses esc, clears/sends their draft -> no duplicate is typed back, and queued wakeup delivers.
+        self.fake.agents[0]["agent_status"] = "idle"
+        self.fake.reads["manager"] = _copilot_screen("")
+        self.assertEqual(mod.try_restore_stashed_draft(self.client, gate.input_guard), (False, ""))
+        self.assertEqual(self.fake.sent_texts, [])
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=50.0, quiet_sec=2.0, draft_idle_sec=30.0)
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=53.0, quiet_sec=2.0, draft_idle_sec=30.0)
+        self.assertEqual(len(self.fake.prompts), 1)
+
+        # Subcase 2: screen becomes unrecognized (found=False) even while status stays idle -> must NOT count as empty!
+        self.fake = FakeHerdr()
+        self.client = mod.HerdrClient(runner=self.fake.runner)
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="idle", state_change_seq=1)]
+        self.fake.reads["manager"] = _copilot_screen("hello world draft")
+        self.fake.on_send_keys = lambda _t, _keys: self.fake.reads.__setitem__(
+            "manager", "Some unexpected overlay screen\nwithout any composer box\n"
+        )
+        gate = mod.NotifyGate()
+        pending = [self.done_event()]
+        mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0, draft_idle_sec=30.0)
+        ok, reason = mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=35.0, draft_idle_sec=30.0)
+        self.assertFalse(ok)
+        self.assertIn("non-input alert", reason)
+        self.assertEqual(len(self.fake.keys), 1)  # aborted immediately, no second key sequence
+        self.assertEqual(self.fake.prompts, [])
+        self.assertEqual(gate.input_guard.stashed_drafts, [])
+        self.assertEqual(len(self.fake.notifications), 1)
+
+    def test_multiple_stashed_drafts_preserved_and_restored_in_order(self) -> None:
+        self.fake.agents = [make_agent("w1:p1", name="manager", status="idle", state_change_seq=1)]
+        self._install_copilot_clear_handler("manager")
+        gate = mod.NotifyGate()
+
+        # First abandoned draft stashed for T-01 wakeup.
+        pending1 = [self.done_event("T-01")]
+        self.fake.reads["manager"] = _copilot_screen("first draft")
+        mod.try_notify_manager(self.client, "manager", pending1, self.state, gate, now=0.0, draft_idle_sec=30.0)
+        mod.try_notify_manager(self.client, "manager", pending1, self.state, gate, now=35.0, draft_idle_sec=30.0)
+        self.fake.agents[0].update(agent_status="working", state_change_seq=2)
+        self.assertTrue(mod.try_notify_manager(self.client, "manager", pending1, self.state, gate, now=36.0)[0])
+
+        # Before restore occurs, user types a second draft and walks away -> second stash must keep first draft too!
+        self.fake.agents[0]["agent_status"] = "idle"
+        self.fake.reads["manager"] = _copilot_screen("second draft")
+        pending2 = [self.done_event("T-02")]
+        mod.try_notify_manager(self.client, "manager", pending2, self.state, gate, now=50.0, draft_idle_sec=30.0)
+        mod.try_notify_manager(self.client, "manager", pending2, self.state, gate, now=85.0, draft_idle_sec=30.0)
+        self.assertEqual(len(gate.input_guard.stashed_drafts), 2)
+        self.assertEqual([d.text for d in gate.input_guard.stashed_drafts], ["first draft", "second draft"])
+        self.fake.agents[0].update(agent_status="working", state_change_seq=3)
+        self.assertTrue(mod.try_notify_manager(self.client, "manager", pending2, self.state, gate, now=86.0)[0])
+
+        # Manager returns to idle with empty box -> both drafts restored in chronological order via ctrl+j (no Enter).
+        self.fake.agents[0]["agent_status"] = "idle"
+        self.fake.keys.clear()
+        restored, msg = mod.try_restore_stashed_draft(self.client, gate.input_guard)
+        self.assertTrue(restored, msg)
+        self.assertEqual(self.fake.sent_texts, [("w1:p1", "first draft"), ("w1:p1", "second draft")])
+        self.assertEqual(self.fake.keys, [["w1:p1", "ctrl+j"]])
+        self.assertEqual(gate.input_guard.stashed_drafts, [])
+
+    def test_transcript_modal_hints_above_composer_do_not_hide_draft_across_clis(self) -> None:
+        hints = [
+            "Reply y and press enter to submit",
+            "Use esc to cancel or ↑/↓ navigate · enter select [y/n]",
+        ]
+        draft = "my half typed draft"
+        for hint in hints:
+            layouts = [
+                ("copilot", f" ● {hint}\n" + _copilot_screen(draft), f" ● {hint}\n" + _copilot_screen("")),
+                ("claude", f" ● {hint}\n" + _claude_screen(draft), f" ● {hint}\n" + _claude_screen("")),
+                ("claude", f" ● {hint}\n" + _claude_screen(draft, boxed=True), f" ● {hint}\n" + _claude_screen("", boxed=True)),
+                ("codex", f"• {hint}\n" + _codex_screen(draft), f"• {hint}\n" + _codex_screen("Ask Codex to do anything")),
+            ]
+            for kind, draft_screen, empty_screen in layouts:
+                with self.subTest(kind=kind, hint=hint[:24]):
+                    cs_draft = mod.extract_composer_state(draft_screen, kind=kind)
+                    self.assertTrue(cs_draft.found, msg=cs_draft)
+                    self.assertTrue(cs_draft.has_text, msg=cs_draft)
+                    self.assertEqual(cs_draft.composer_text, draft)
+
+                    # Delivery must defer when a draft is present beneath a hint-like transcript line.
+                    self.fake = FakeHerdr()
+                    self.client = mod.HerdrClient(runner=self.fake.runner)
+                    self.fake.agents = [make_agent("w1:p1", name="manager", kind=kind, status="idle")]
+                    self.fake.reads["manager"] = draft_screen
+                    pending = [self.done_event()]
+                    gate = mod.NotifyGate()
+                    ok, reason = mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0)
+                    self.assertFalse(ok)
+                    self.assertIn("deferred", reason)
+                    self.assertEqual(self.fake.prompts, [])
+                    self.assertEqual(len(pending), 1)
+
+                    # When the composer beneath the same transcript hint is genuinely empty, it delivers immediately.
+                    cs_empty = mod.extract_composer_state(empty_screen, kind=kind)
+                    self.assertTrue(cs_empty.found, msg=cs_empty)
+                    self.assertFalse(cs_empty.has_text, msg=cs_empty)
+                    self.fake.reads["manager"] = empty_screen
+                    gate2 = mod.NotifyGate()
+                    mod.try_notify_manager(self.client, "manager", pending, self.state, gate2, now=0.0)
+                    self.assertEqual(len(self.fake.prompts), 1)
+
+    def test_real_modal_and_unrecognized_screen_never_treated_as_empty_for_delivery(self) -> None:
+        ruled_modal = (
+            "────────────────────────────────────────\n"
+            "❯ This computer\n"
+            "  GitHub Cloud\n"
+            "────────────────────────────────────────\n"
+            " ↑/↓ navigate · enter select · esc cancel\n"
+        )
+        boxed_headerless_modal = (
+            "╭──────────────────────────────────────╮\n"
+            "│ ❯ This computer                      │\n"
+            "│   GitHub Cloud                       │\n"
+            "│ ↑/↓ navigate · enter select · esc cancel │\n"
+            "╰──────────────────────────────────────╯\n"
+        )
+        copilot_boxed_env_modal = (
+            "╭─────────────────────────────────────────────────────╮\n"
+            "│ Where should this session run?                      │\n"
+            "│                                                     │\n"
+            "│ ❯ This computer · /tmp/ws/esc to cancel             │\n"
+            "│   New cloud sandbox                                 │\n"
+            "│                                                     │\n"
+            "│ ↑/↓ navigate · enter select · ctrl+o manage environments · esc cancel │\n"
+            "╰─────────────────────────────────────────────────────╯\n"
+        )
+        claude_trust_dialog = (
+            "────────────────────────────────────────\n"
+            " Accessing workspace:\n"
+            " /tmp/ws/esc to cancel\n"
+            " ❯ No, exit\n"
+            "   Yes, I trust this folder\n"
+            " Enter to confirm · Esc to cancel\n"
+        )
+        codex_trust_dialog = (
+            "  Folder access\n"
+            "  /tmp/ws/esc to cancel\n"
+            "› 1. Trust and continue\n"
+            "  2. Back to Agent Command Center\n"
+            "  enter continue · esc back\n"
+        )
+        codex_hooks_dialog = (
+            "  Hooks need review\n"
+            "  1 hook is new or changed.\n"
+            "› 1. Review hooks\n"
+            "  2. Trust all and continue\n"
+            "  3. Continue without trusting (hooks won't run)\n"
+            "  enter confirm · esc skip\n"
+        )
+        codex_hooks_table_dialog = (
+            "  Hooks\n"
+            "  Event                 Installed   Active      Review      Description\n"
+            "› PreToolUse            1           0           1           Before a tool executes\n"
+            "  PostToolUse           0           0           0           After a tool executes\n"
+            "  t trust all · enter review · esc close\n"
+        )
+        codex_unnumbered_picker = (
+            "› Local workspace · /tmp/a\n"
+            "  Cloud sandbox · /tmp/b\n"
+            "  ↑/↓ navigate · enter select · esc cancel\n"
+        )
+        modal_screens = [
+            ("copilot", COPILOT_ENV_MODAL),
+            ("copilot", copilot_boxed_env_modal),
+            ("copilot", COPILOT_APPROVAL_DIALOG),
+            ("copilot", ruled_modal),
+            ("copilot", boxed_headerless_modal),
+            ("claude", (FIXTURES / "claude-blocked.txt").read_text(encoding="utf-8")),
+            ("claude", claude_trust_dialog),
+            ("codex", codex_trust_dialog),
+            ("codex", codex_hooks_dialog),
+            ("codex", codex_hooks_table_dialog),
+            ("codex", codex_unnumbered_picker),
+            ("copilot", "Unrecognized screen\nwith arbitrary non-composer lines\n"),
+        ]
+        for kind, screen in modal_screens:
+            with self.subTest(kind=kind, sample=screen[:40]):
+                cs = mod.extract_composer_state(screen, kind=kind)
+                self.assertFalse(cs.found, msg=cs)
+                self.assertFalse(cs.has_text, msg=cs)
+
+                # Even if Herdr reports idle while a modal/unrecognized screen is shown, delivery must defer (never empty!).
+                self.fake = FakeHerdr()
+                self.client = mod.HerdrClient(runner=self.fake.runner)
+                self.fake.agents = [make_agent("w1:p1", name="manager", kind=kind, status="idle")]
+                self.fake.reads["manager"] = screen
+                pending = [self.done_event()]
+                gate = mod.NotifyGate()
+                ok, reason = mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0, draft_idle_sec=30.0)
+                self.assertFalse(ok)
+                self.assertIn("not recognized", reason)
+                self.assertEqual(self.fake.prompts, [])
+                self.assertEqual(len(pending), 1)
+
+                # After draft_idle_sec unchanged, alerts once via Herdr notification without clearing or injecting.
+                ok2, reason2 = mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=35.0, draft_idle_sec=30.0)
+                self.assertFalse(ok2)
+                self.assertIn("non-input alert", reason2)
+                self.assertEqual(self.fake.keys, [])
+                self.assertEqual(self.fake.prompts, [])
+                self.assertEqual(len(self.fake.notifications), 1)
+
+        # Manual `resume` without --force also refuses an unrecognized/modal screen.
+        self.fake.reads["manager"] = COPILOT_ENV_MODAL
+        args = mod.build_parser().parse_args(["resume", "manager", "--orch-dir", str(self.orch_dir)])
+        with self.assertRaises(mod.HerdrError) as raised, contextlib.redirect_stderr(io.StringIO()):
+            mod.cmd_resume(args, self.client)
+        self.assertEqual(raised.exception.code, "target_not_ready")
+
+    def test_codex_hint_like_thread_title_and_cwd_do_not_block_delivery(self) -> None:
+        # D1-01 regression: Codex auto-generates thread titles in its model/cwd footer from user prompts;
+        # hint-like thread titles/cwds (e.g. "Add Esc cancel shortcut") must never trigger modal detection.
+        codex_footers = [
+            "  GPT-5.3-Codex high · /tmp/t34ws · Add Esc cancel shortcut\n  ← for agents · ? for shortcuts\n",
+            "  GPT-6-Sol high Fast · /tmp/esc to cancel · ↑/↓ navigate · enter select · esc cancel\n  ← for agents · ? for shortcuts\n",
+            "  GPT-5.3-Codex high · /tmp/t34ws · esc to cancel\n",
+            "  GPT-6.2-Sol high · /tmp/very-long-workspace-dir ·\n  esc to cancel\n  ← for agents · ? for shortcuts\n",
+            "  gpt-5.4 · 95% left · /tmp/enter to submit ·\n  Add Esc cancel shortcut\n",
+            "  GPT-6-Sol high · ~/code/skills · Fix [y/n] and enter to confirm\n  ← for agents · ? for shortcuts\n",
+        ]
+        for footer in codex_footers:
+            empty_screen = "• Done.\n\n› Ask Codex to do anything\n" + footer
+            draft_screen = "• Done.\n\n› my half typed draft\n" + footer
+            with self.subTest(footer=footer.splitlines()[0][:55]):
+                cs_empty = mod.extract_composer_state(empty_screen, kind="codex")
+                self.assertTrue(cs_empty.found, msg=cs_empty)
+                self.assertFalse(cs_empty.has_text, msg=cs_empty)
+                self.assertEqual(cs_empty.fingerprint, "composer:empty")
+
+                # Wakeup delivers immediately when empty.
+                self.fake = FakeHerdr()
+                self.client = mod.HerdrClient(runner=self.fake.runner)
+                self.fake.agents = [make_agent("w1:p1", name="manager", kind="codex", status="done")]
+                self.fake.reads["manager"] = empty_screen
+                pending = [self.done_event()]
+                gate = mod.NotifyGate()
+                mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0)
+                self.assertEqual(len(self.fake.prompts), 1)
+                self.assertEqual(self.fake.notifications, [])
+
+                # Manual `resume` without --force also succeeds.
+                args = mod.build_parser().parse_args(["resume", "manager", "--orch-dir", str(self.orch_dir)])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(mod.cmd_resume(args, self.client), 0)
+
+                # Draft under the same hint-like footer still reads as has_text=True and defers delivery.
+                cs_draft = mod.extract_composer_state(draft_screen, kind="codex")
+                self.assertTrue(cs_draft.found, msg=cs_draft)
+                self.assertTrue(cs_draft.has_text, msg=cs_draft)
+                self.assertEqual(cs_draft.composer_text, "my half typed draft")
+                self.fake.reads["manager"] = draft_screen
+                self.fake.prompts.clear()
+                gate_draft = mod.NotifyGate()
+                ok, reason = mod.try_notify_manager(self.client, "manager", pending, self.state, gate_draft, now=0.0)
+                self.assertFalse(ok)
+                self.assertIn("typing", reason)
+                self.assertEqual(self.fake.prompts, [])
+
+    def test_copilot_and_claude_hint_like_footer_cwd_branch_title_do_not_block_delivery(self) -> None:
+        empty_cases = [
+            (
+                "copilot",
+                " ● Done.\n"
+                " /tmp/esc to cancel [⎇ enter-to-select]  Session: Add Esc cancel shortcut\n"
+                "────────────────────────────────────────\n"
+                "❯ \n"
+                "────────────────────────────────────────\n"
+                " ~/code/skills [⎇ esc-to-cancel*%] · Add Esc cancel shortcut\n",
+            ),
+            (
+                "copilot",
+                "────────────────────────────────────────\n"
+                "❯ \n"
+                "────────────────────────────────────────\n"
+                " ~/work/esc to cancel [⎇ enter to select*%]  Session: Fix [y/n] and enter to submit\n",
+            ),
+            (
+                "copilot",
+                "────────────────────────────────────────\n"
+                "❯ \n"
+                "────────────────────────────────────────\n"
+                " ← open sidebar · Interactive · Allow All\n"
+                " Add Esc cancel shortcut\n",
+            ),
+            (
+                "copilot",
+                "────────────────────────────────────────\n"
+                "❯ \n"
+                "────────────────────────────────────────\n"
+                " ~/code/skills [⎇ main*%]\n"
+                " esc to cancel\n",
+            ),
+            (
+                "copilot",
+                "❯ \n"
+                " ← open sidebar · ~/code/skills [⎇ esc to cancel] · Interactive\n",
+            ),
+            (
+                "claude",
+                "────────────────────────────────────────\n"
+                "❯ \n"
+                "────────────────────────────────────────\n"
+                "  ⏵⏵ bypass permissions on · ~/work/esc to cancel [⎇ enter to confirm] · Add Esc cancel shortcut\n",
+            ),
+            (
+                "claude",
+                "────────────────────────────────────────\n"
+                "❯ \n"
+                "────────────────────────────────────────\n"
+                "  ~/code/skills (esc to cancel) · Fix [y/n] and enter to submit · Opus 4.5\n",
+            ),
+            (
+                "claude",
+                "╭──────────────────────────────────────╮\n"
+                "│ >                                    │\n"
+                "╰──────────────────────────────────────╯\n"
+                "  ~/code/skills [⎇ esc to cancel] · Add Esc cancel shortcut · ? for shortcuts\n",
+            ),
+        ]
+        for kind, screen in empty_cases:
+            with self.subTest(kind=kind, tail=screen.splitlines()[-1][:55]):
+                cs = mod.extract_composer_state(screen, kind=kind)
+                self.assertTrue(cs.found, msg=cs)
+                self.assertFalse(cs.has_text, msg=cs)
+                self.assertEqual(cs.fingerprint, "composer:empty")
+
+                self.fake = FakeHerdr()
+                self.client = mod.HerdrClient(runner=self.fake.runner)
+                self.fake.agents = [make_agent("w1:p1", name="manager", kind=kind, status="idle")]
+                self.fake.reads["manager"] = screen
+                pending = [self.done_event()]
+                gate = mod.NotifyGate()
+                mod.try_notify_manager(self.client, "manager", pending, self.state, gate, now=0.0)
+                self.assertEqual(len(self.fake.prompts), 1)
+                self.assertEqual(self.fake.notifications, [])
+
+        # Multi-line boxed Claude draft containing hint-like prose must still read as a real draft.
+        boxed_draft = (
+            "╭──────────────────────────────────────╮\n"
+            "│ > Please add                         │\n"
+            "│   esc to cancel and enter to submit  │\n"
+            "╰──────────────────────────────────────╯\n"
+            "  ? for shortcuts\n"
+        )
+        cs_boxed = mod.extract_composer_state(boxed_draft, kind="claude")
+        self.assertTrue(cs_boxed.found, msg=cs_boxed)
+        self.assertTrue(cs_boxed.has_text, msg=cs_boxed)
+        self.assertEqual(cs_boxed.composer_text, "Please add\nesc to cancel and enter to submit")
 
 
 class SpawnWorkerTests(unittest.TestCase):
@@ -881,7 +1693,10 @@ class SelfClearTests(unittest.TestCase):
             "procs": [{"pid": 1234, "argv": ["copilot", "--model", "gemini-4-carbon"], "cwd": "/"}],
         }
         self.fake.start_status = "blocked"
-        self.fake.reads["wD:p2"] = "│ Allow unknown MCP tool? │\n│ ❯ 1. Yes │"
+        self.fake.reads["wD:p2"] = _copilot_screen("")
+        self.fake.on_start_agent = lambda _args: self.fake.reads.__setitem__(
+            "wD:p2", "│ Allow unknown MCP tool? │\n│ ❯ 1. Yes │"
+        )
         path = self.write_request(manager="wD:p2", phase="requested")
         state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
         self.assertEqual(state, "error")

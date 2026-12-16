@@ -375,16 +375,24 @@ class HerdrClient:
             raise HerdrError(f"Unexpected `agent get` payload for {target}")
         return AgentSnapshot.from_dict(agent_raw)
 
-    def read_agent(self, target: str, lines: int = 30, source: str = "recent-unwrapped") -> str:
+    def read_agent(
+        self,
+        target: str,
+        lines: int = 30,
+        source: str = "recent-unwrapped",
+        fmt: str | None = None,
+    ) -> str:
         # `herdr agent read` prints raw terminal text (not JSON); accept a JSON envelope too.
         args = ["agent", "read", target, "--source", source]
         if source != "visible":
             args.extend(["--lines", str(lines)])
+        if fmt:
+            args.extend(["--format", fmt])
         try:
             raw = self._run_text(args)
         except HerdrError as exc:
             if source != "visible" and exc.code == "agent_not_idle":
-                return self.read_agent(target, source="visible")
+                return self.read_agent(target, source="visible", fmt=fmt)
             raise
         if raw.lstrip().startswith("{"):
             try:
@@ -463,6 +471,25 @@ class HerdrClient:
 
     def send_keys(self, target: str, *keys: str) -> None:
         self._run_text(["agent", "send-keys", target, *keys])
+
+    def send_text_to_pane(self, pane_id: str, text: str) -> None:
+        self._run_text(["pane", "send-text", pane_id, text])
+
+    def show_notification(
+        self,
+        title: str,
+        body: str = "",
+        sound: str = "request",
+        position: str | None = None,
+    ) -> None:
+        args = ["notification", "show", title]
+        if body:
+            args.extend(["--body", body])
+        if position:
+            args.extend(["--position", position])
+        if sound:
+            args.extend(["--sound", sound])
+        self._run_text(args)
 
 
 def parse_terminal_marker(text: str, status: str | None = None) -> MarkerInfo | None:
@@ -1020,6 +1047,937 @@ class OrchWatcher:
         return events
 
 
+DEFAULT_INPUT_QUIET_SEC = 2.0
+DEFAULT_DRAFT_IDLE_SEC = 300.0
+DEFAULT_INPUT_RECHECK_SEC = 0.15
+
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_COMPOSER_RULE_RE = re.compile(r"^[╭╰]?[─═]{3,}[╮╯]?$")
+_BOX_LEAD_RE = re.compile(r"^[│┃║]\s?")
+_MODAL_EDGE_RE = re.compile(r"^[\s│┃║|╭╰╮╯]+|[\s│┃║|╭╰╮╯]+$")
+_MODAL_HINT_SEP_RE = re.compile(r"\s*[·•|;]\s*|\s*,\s+|\s+/\s+|\s{2,}")
+_STATUS_PATH_RE = re.compile(r"(?:^|[\s·•|(\[])(?:~/|/[A-Za-z0-9._-]+/)|[·•|]\s*/[A-Za-z0-9._-]+")
+_STATUS_BRANCH_RE = re.compile(r"\[?\s*⎇\s+")
+_STATUS_CHROME_RE = re.compile(
+    r"(?:^|\s)←\s*(?:open\s+sidebar|for\s+agents)\b"
+    r"|\?\s+for\s+shortcuts\b"
+    r"|⏵⏵"
+    r"|\b(?:Run\s+on|Session|Title|Branch|Project|Workspace|Repo)\s*:"
+    r"|\bAIC\s+used\b"
+    r"|\b\d+(?:\.\d+)?[KM]\s+context\b"
+    r"|\b\d+%\s+(?:context\s+)?left\b"
+    r"|\b\d+(?:\.\d+)?k\s+tokens\b"
+    r"|\bshift\+tab\s+to\s+cycle\b",
+    re.I,
+)
+_NAMED_KEY_ATOM = (
+    r"(?:"
+    r"↑/↓|↓/↑|↑↓|↓↑|←/→|→/←|←→|up/down|left/right"
+    r"|[↑↓←→↵⏎?]"
+    r"|(?:ctrl|alt|cmd|meta|shift)\+[a-z0-9↑↓←→/+-]+"
+    r"|esc(?:ape)?|enter|return|tab|space|backspace|del(?:ete)?|pgup|pgdn|home|end|up|down|left|right"
+    r"|[a-z0-9]/[a-z0-9]"
+    r"|\d-\d"
+    r")"
+)
+_NAMED_KEY_SPEC = rf"{_NAMED_KEY_ATOM}(?:\s*(?:/|or)\s*{_NAMED_KEY_ATOM})?"
+_MODAL_PRIMARY_SEG_RE = re.compile(
+    r"^(?:(?:press|use)\s+)?(?:"
+    r"(?:(?:ctrl\+c\s+or\s+)?(?:esc|escape)(?:\s+or\s+ctrl\+c)?)(?:\s+again)?(?::?\s+(?:to\s+)?)"
+    r"(?:cancel|close|back|go\s+back|skip|exit|dismiss|abort|quit|stop)"
+    r"|(?:enter|return|↵|⏎)(?::?\s+(?:to\s+)?)"
+    r"(?:select|confirm|submit|continue|accept|proceed|approve|review|open|choose|apply)"
+    r"|(?:↑/↓|↓/↑|↑↓|↓↑|up/down|j/k)(?:\s+or\s+(?:↑/↓|↓/↑|↑↓|↓↑|up/down|j/k))?(?::?\s+(?:to\s+)?)"
+    r"(?:navigate|move|select|scroll|choose)"
+    r"|(?:\[y/n\]|\(y/n\)|y/n)(?:\s+(?:to\s+)?(?:confirm|approve|allow|accept|continue))?"
+    r")$",
+    re.I,
+)
+_MODAL_COMPANION_SEG_RE = re.compile(
+    rf"^(?:(?:press|use)\s+)?(?:"
+    rf"{_NAMED_KEY_SPEC}(?::?\s+(?:to\s+)?)[a-z][a-z0-9_-]*(?:\s+[a-z0-9_-]+){{0,3}}"
+    r"|type\s+to\s+(?:filter|search)"
+    r")$",
+    re.I,
+)
+_MODAL_SINGLE_KEY_SEG_RE = re.compile(
+    r"^[a-z0-9]\s+(?:to\s+)?[a-z][a-z0-9_-]*(?:\s+[a-z0-9_-]+){0,2}$"
+)
+_MODAL_YN_PROMPT_RE = re.compile(
+    r"^(?:(?:.{1,80}\?|(?:confirm|proceed|continue|allow|accept|approve|trust|overwrite))\s+)?"
+    r"(?:\[y/n\]|\(y/n\))$",
+    re.I,
+)
+_UNRELIABLE_DRAFT_RE = re.compile(r"\[(?:Pasted\b[^\]]*|Image\s*#\d+[^\]]*)\]", re.I)
+# Verified on real copilot (1.0.127), claude, and codex panes:
+# ctrl+a/ctrl+k (and ctrl+u/ctrl+k fallback) clear single/multi-line drafts without opening modals,
+# submitting, or interrupting. Never send ctrl+e (opens Copilot's "change environment" modal),
+# enter, ctrl+c, or esc.
+_DEFAULT_CLEAR_LINE_KEYS: tuple[tuple[str, ...], ...] = (("ctrl+a", "ctrl+k"), ("ctrl+u", "ctrl+k"))
+_CLI_CLEAR_LINE_KEYS: dict[str, tuple[tuple[str, ...], ...]] = {
+    "copilot": (("ctrl+a", "ctrl+k"), ("ctrl+u", "ctrl+k")),
+    "claude": (("ctrl+a", "ctrl+k"), ("ctrl+u", "ctrl+k")),
+    "codex": (("ctrl+a", "ctrl+k"), ("ctrl+u", "ctrl+k")),
+}
+_PLAIN_PLACEHOLDER_PATTERNS = (
+    # Copilot CLI
+    re.compile(r"^Type\s+@\s+to\s+mention\s+files\b.*", re.I),
+    re.compile(r"^Ask\s+(?:Copilot|Claude|anything)(?:\.{3}|…)?$", re.I),
+    re.compile(r"^(?:Enter|Write|Type)\s+a\s+(?:prompt|message)(?:\.{3}|…)?$", re.I),
+    re.compile(r"^Send\s+a\s+message(?:\.{3}|…)?$", re.I),
+    # Claude Code CLI
+    re.compile(r'^Try\s+"[^"]+(?:"|…|\.{3})$'),
+    # Codex CLI built-in rotating placeholders
+    re.compile(r"^Ask\s+Codex\s+to\s+do\s+anything$", re.I),
+    re.compile(r"^Ask\s+a\s+follow-up\s+question$", re.I),
+    re.compile(r"^Explain\s+this\s+codebase$", re.I),
+    re.compile(r"^Find\s+and\s+fix\s+a\s+bug\s+in\s+@\S+$", re.I),
+    re.compile(r"^Summarize\s+recent\s+commits$", re.I),
+    re.compile(r"^Implement\s+\{[^}]+\}$", re.I),
+    re.compile(r"^Write\s+tests\s+for\s+@\S+$", re.I),
+    re.compile(r"^Improve\s+documentation\s+in\s+@\S+$", re.I),
+    re.compile(r"^Run\s+tests\s+and\s+fix\s+any\s+failures$", re.I),
+    re.compile(r"^Use\s+/skills\s+to\s+list\s+available\s+skills$", re.I),
+    # Inline ghost-suggestion hint suffix (plain-text fallback)
+    re.compile(r"^.*\s{2,}(?:tab\s+to\s+accept|→\s*accept|↵\s*send)$", re.I),
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class ComposerState:
+    found: bool
+    has_text: bool
+    composer_text: str
+    fingerprint: str
+    reliable: bool = True
+    line_count: int = 0
+
+
+@dataclasses.dataclass
+class StashedDraft:
+    path: Path
+    text: str
+    pane_id: str
+    target: str
+    kind: str | None = None
+    stashed_at: float = 0.0
+
+
+@dataclasses.dataclass
+class InputGuardState:
+    last_fp: str | None = None
+    last_active_ts: float | None = None
+    defer_since: float | None = None
+    draft_fp: str | None = None
+    draft_unchanged_since: float | None = None
+    draft_alerted: bool = False
+    next_check_ts: float = 0.0
+    backoff_sec: float = 1.0
+    stashed_drafts: list[StashedDraft] = dataclasses.field(default_factory=list)
+    quiet_sec: float = DEFAULT_INPUT_QUIET_SEC
+    draft_idle_sec: float = DEFAULT_DRAFT_IDLE_SEC
+    recheck_delay: float = 0.0
+    wait: Callable[[float], Any] = time.sleep
+
+    @property
+    def stashed_draft(self) -> StashedDraft | None:
+        return self.stashed_drafts[-1] if self.stashed_drafts else None
+
+    def reset(self, *, keep_stashed: bool = True) -> None:
+        self.last_fp = None
+        self.last_active_ts = None
+        self.defer_since = None
+        self.draft_fp = None
+        self.draft_unchanged_since = None
+        self.draft_alerted = False
+        self.next_check_ts = 0.0
+        self.backoff_sec = 1.0
+        if not keep_stashed:
+            self.stashed_drafts.clear()
+
+
+def _is_plain_placeholder(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    return any(pat.fullmatch(stripped) for pat in _PLAIN_PLACEHOLDER_PATTERNS)
+
+
+def _scan_ansi_chars(raw_line: str) -> list[tuple[str, bool, bool, bool]]:
+    """Return `(char, dim, muted, reverse)` tuples across a single ANSI terminal line."""
+    chars: list[tuple[str, bool, bool, bool]] = []
+    dim = False
+    muted = False
+    reverse = False
+    pos = 0
+    for match in _ANSI_RE.finditer(raw_line):
+        if match.start() > pos:
+            for ch in raw_line[pos:match.start()]:
+                chars.append((" " if ch == "\xa0" else ch, dim, muted, reverse))
+        seq = match.group(0)
+        if seq.startswith("\x1b[") and seq.endswith("m"):
+            body = seq[2:-1]
+            raw_codes = body.split(";") if body else ["0"]
+            codes: list[int] = []
+            for tok in raw_codes:
+                if not tok:
+                    codes.append(0)
+                elif tok.isdigit():
+                    codes.append(int(tok))
+            i = 0
+            while i < len(codes):
+                code = codes[i]
+                if code == 0:
+                    dim = False
+                    muted = False
+                    reverse = False
+                elif code == 2:
+                    dim = True
+                elif code == 22:
+                    dim = False
+                elif code == 7:
+                    reverse = True
+                elif code == 27:
+                    reverse = False
+                elif code == 90:
+                    muted = True
+                elif code == 39 or (30 <= code <= 37) or (91 <= code <= 97):
+                    muted = False
+                elif code in (38, 48):
+                    if i + 2 < len(codes) and codes[i + 1] == 5:
+                        if code == 38:
+                            n = codes[i + 2]
+                            muted = n == 8 or (236 <= n <= 249)
+                        i += 3
+                        continue
+                    if i + 4 < len(codes) and codes[i + 1] == 2:
+                        if code == 38:
+                            r, g, b = codes[i + 2], codes[i + 3], codes[i + 4]
+                            avg = (r + g + b) / 3.0
+                            muted = (max(r, g, b) - min(r, g, b) <= 18) and (60.0 <= avg <= 175.0)
+                        i += 5
+                        continue
+                i += 1
+        pos = match.end()
+    if pos < len(raw_line):
+        for ch in raw_line[pos:]:
+            chars.append((" " if ch == "\xa0" else ch, dim, muted, reverse))
+    return chars
+
+
+def _strip_styled_box_edges(chars: list[tuple[str, bool, bool, bool]], strip_left_box: bool) -> list[tuple[str, bool, bool, bool]]:
+    end = len(chars)
+    while end > 0 and chars[end - 1][0].isspace():
+        end -= 1
+    while end > 0 and chars[end - 1][0] in "│┃║▐█":
+        end -= 1
+    while end > 0 and chars[end - 1][0].isspace():
+        end -= 1
+    start = 0
+    if strip_left_box:
+        while start < end and chars[start][0].isspace():
+            start += 1
+        if start < end and chars[start][0] in "│┃║":
+            start += 1
+            if start < end and chars[start][0] == " ":
+                start += 1
+    return chars[start:end]
+
+
+def _is_codex_shortcut_footer(line: str) -> bool:
+    s = line.lstrip()
+    return (
+        s.startswith("← for agents")
+        or "? for shortcuts" in s
+        or bool(re.search(r"\b\d+%\s+(?:context\s+)?left\b", s, re.I))
+    )
+
+
+def _is_codex_footer_line(line: str) -> bool:
+    s = line.lstrip()
+    return _is_codex_shortcut_footer(s) or bool(re.search(r"·\s*(?:~/|/)", s))
+
+
+def _is_composer_status_line(line: str) -> bool:
+    """True when a line is structurally a composer status/metadata footer (cwd, branch, model/context, shortcuts)."""
+    cleaned = _MODAL_EDGE_RE.sub("", line).strip()
+    if not cleaned:
+        return False
+    return bool(
+        _STATUS_PATH_RE.search(cleaned)
+        or _STATUS_BRANCH_RE.search(cleaned)
+        or _STATUS_CHROME_RE.search(cleaned)
+    )
+
+
+def _classify_modal_hint_segment(seg: str) -> str | None:
+    if _MODAL_PRIMARY_SEG_RE.fullmatch(seg):
+        return "primary"
+    if _MODAL_COMPANION_SEG_RE.fullmatch(seg) or _MODAL_SINGLE_KEY_SEG_RE.fullmatch(seg):
+        return "companion"
+    return None
+
+
+def _is_modal_hint_line(line: str, *, require_multi: bool = False) -> bool:
+    """True only when the entire line is structurally a TUI dialog/modal hint row, never free-text footers."""
+    cleaned = _MODAL_EDGE_RE.sub("", line).strip()
+    if not cleaned or _is_composer_status_line(cleaned):
+        return False
+    if not require_multi and _MODAL_YN_PROMPT_RE.fullmatch(cleaned):
+        return True
+    raw_segments = [seg.strip() for seg in _MODAL_HINT_SEP_RE.split(cleaned) if seg.strip()]
+    if not raw_segments:
+        return False
+    segments: list[str] = []
+    primary_count = 0
+    for seg in raw_segments:
+        kind = _classify_modal_hint_segment(seg)
+        if kind is not None:
+            segments.append(seg)
+            if kind == "primary":
+                primary_count += 1
+            continue
+        or_parts = [p.strip() for p in re.split(r"\s+or\s+", seg, flags=re.I) if p.strip()]
+        if len(or_parts) < 2:
+            return False
+        for part in or_parts:
+            pkind = _classify_modal_hint_segment(part)
+            if pkind is None:
+                return False
+            segments.append(part)
+            if pkind == "primary":
+                primary_count += 1
+    if primary_count == 0:
+        return False
+    if require_multi and len(segments) < 2:
+        return False
+    return True
+
+
+def _match_composer_prompt_glyph(stripped: str, kind: str | None) -> str | None:
+    if not stripped or _OPTION_LINE_RE.match(stripped):
+        return None
+    if stripped.startswith("❯"):
+        rest = stripped[1:]
+        if not rest or rest[0].isspace():
+            if not re.match(r"^\s*Thought\s+for\s+", rest, re.I):
+                return "❯"
+    if stripped.startswith("›"):
+        rest = stripped[1:]
+        if not rest or rest[0].isspace():
+            return "›"
+    if kind in (None, "claude") and stripped.startswith(">"):
+        rest = stripped[1:]
+        if not rest or rest[0].isspace():
+            return ">"
+    return None
+
+
+def _evaluate_composer_lines(
+    raw_lines: Sequence[str],
+    body_indices: Sequence[int],
+    prompt_glyph: str,
+    *,
+    strip_left_box: bool,
+    clipped: bool = False,
+) -> ComposerState:
+    styled_lines: list[list[tuple[str, bool, bool, bool]]] = []
+    has_ansi = False
+    first_seen = False
+    for idx in body_indices:
+        raw_line = raw_lines[idx]
+        if "\x1b[" in raw_line:
+            has_ansi = True
+        chars = _strip_styled_box_edges(_scan_ansi_chars(raw_line), strip_left_box)
+        if not first_seen:
+            if not any(not c[0].isspace() for c in chars):
+                continue
+            first_seen = True
+            pos = 0
+            while pos < len(chars) and chars[pos][0].isspace():
+                pos += 1
+            if pos < len(chars) and chars[pos][0] == prompt_glyph:
+                pos += 1
+            if pos < len(chars) and chars[pos][0] == " ":
+                pos += 1
+            chars = chars[pos:]
+        styled_lines.append(chars)
+
+    while styled_lines and not any(not c[0].isspace() for c in styled_lines[-1]):
+        styled_lines.pop()
+
+    non_ws = [item for line in styled_lines for item in line if not item[0].isspace()]
+    if not non_ws:
+        return ComposerState(found=True, has_text=False, composer_text="", fingerprint="composer:empty", reliable=True, line_count=0)
+
+    plain_lines = ["".join(c[0] for c in line).rstrip() for line in styled_lines]
+    # Remove common 2-space continuation indent used by TUIs on wrapped/multi-line composer rows.
+    if len(plain_lines) > 1:
+        cleaned_lines = [plain_lines[0]] + [ln[2:] if ln.startswith("  ") else ln for ln in plain_lines[1:]]
+    else:
+        cleaned_lines = plain_lines
+    full_plain = "\n".join(cleaned_lines).strip()
+
+    if has_ansi:
+        normal_chars = [item for item in non_ws if not item[1] and not item[2] and not item[3]]
+        placeholder_chars = [item for item in non_ws if item[1] or item[2]]
+        cursor_chars = [item for item in non_ws if item[3] and not item[1] and not item[2]]
+        if not normal_chars:
+            if placeholder_chars and (
+                not cursor_chars
+                or (len(cursor_chars) == 1 and non_ws[0][3] and not non_ws[0][1] and not non_ws[0][2])
+            ):
+                return ComposerState(
+                    found=True,
+                    has_text=False,
+                    composer_text="",
+                    fingerprint="composer:empty",
+                    reliable=True,
+                    line_count=0,
+                )
+        else:
+            # Extract only non-dim/non-muted text so ghost autocomplete after a real draft never masks the draft.
+            normal_lines: list[str] = []
+            for line in styled_lines:
+                kept = "".join(c[0] for c in line if not c[1] and not c[2]).rstrip()
+                if kept.strip():
+                    normal_lines.append(kept)
+            if len(normal_lines) > 1:
+                normal_cleaned = [normal_lines[0]] + [ln[2:] if ln.startswith("  ") else ln for ln in normal_lines[1:]]
+            else:
+                normal_cleaned = normal_lines
+            normal_plain = "\n".join(normal_cleaned).strip()
+            if len(normal_cleaned) == 1 and _is_plain_placeholder(normal_plain):
+                return ComposerState(
+                    found=True,
+                    has_text=False,
+                    composer_text="",
+                    fingerprint="composer:empty",
+                    reliable=True,
+                    line_count=0,
+                )
+            full_plain = normal_plain or full_plain
+            cleaned_lines = normal_cleaned or cleaned_lines
+    else:
+        if len(cleaned_lines) == 1 and _is_plain_placeholder(full_plain):
+            return ComposerState(
+                found=True,
+                has_text=False,
+                composer_text="",
+                fingerprint="composer:empty",
+                reliable=True,
+                line_count=0,
+            )
+
+    reliable = (
+        not clipped
+        and bool(full_plain)
+        and len(cleaned_lines) <= 10
+        and not _UNRELIABLE_DRAFT_RE.search(full_plain)
+    )
+    fp = "composer:" + hashlib.sha1(full_plain.encode("utf-8")).hexdigest()
+    return ComposerState(
+        found=True,
+        has_text=True,
+        composer_text=full_plain,
+        fingerprint=fp,
+        reliable=reliable,
+        line_count=len(cleaned_lines),
+    )
+
+
+def extract_composer_state(text: str, kind: str | None = None) -> ComposerState:
+    """Inspect visible pane output (plain or ANSI) to detect user input across Copilot, Claude, and Codex."""
+    raw_lines = text.splitlines()
+    plain_lines = [_BOX_END_RE.sub("", _ANSI_RE.sub("", line).replace("\xa0", " ")).rstrip() for line in raw_lines]
+    non_empty = [i for i, line in enumerate(plain_lines) if line.strip()]
+    if not non_empty:
+        return ComposerState(found=False, has_text=False, composer_text="", fingerprint="bottom:", reliable=False)
+
+    tail = non_empty[-24:]
+
+    # Layout A: paired horizontal rules or bordered box (Copilot CLI, Claude Code CLI).
+    # Only reject when a genuine dialog/modal hint row appears below `bot` or inside a
+    # bordered box without a composer footer — never scan transcript lines above `top`
+    # or free-text status/cwd/branch/title footer lines.
+    for bot in reversed(tail[-14:]):
+        if not _COMPOSER_RULE_RE.fullmatch(plain_lines[bot].strip()):
+            continue
+        top: int | None = None
+        for cand in range(bot - 1, max(-1, bot - 19), -1):
+            if _COMPOSER_RULE_RE.fullmatch(plain_lines[cand].strip()):
+                top = cand
+                break
+        if top is None:
+            continue
+        footer_lines = [plain_lines[k] for k in range(bot + 1, len(plain_lines)) if plain_lines[k].strip()]
+        has_composer_footer = any(_is_composer_status_line(line) for line in footer_lines)
+        if any(_is_modal_hint_line(line, require_multi=has_composer_footer) for line in footer_lines):
+            continue
+        body_indices = list(range(top + 1, bot))
+        first_plain = ""
+        first_pos: int | None = None
+        strip_left_box = plain_lines[top].strip().startswith("╭") or plain_lines[bot].strip().startswith("╰")
+        for pos, idx in enumerate(body_indices):
+            cand_line = plain_lines[idx].strip()
+            if strip_left_box or cand_line.startswith(("│", "┃", "║")):
+                cand_line = _BOX_LEAD_RE.sub("", cand_line).strip()
+                strip_left_box = True
+            if cand_line:
+                first_plain = cand_line
+                first_pos = pos
+                break
+        if strip_left_box and first_pos is not None and not has_composer_footer and any(
+            _is_modal_hint_line(plain_lines[idx]) for idx in body_indices[first_pos + 1:]
+        ):
+            continue
+        glyph = _match_composer_prompt_glyph(first_plain, kind)
+        if glyph in ("❯", ">"):
+            return _evaluate_composer_lines(
+                raw_lines,
+                body_indices,
+                glyph,
+                strip_left_box=strip_left_box,
+            )
+
+    # Layout B: Codex CLI unruled `›` prompt above model/shortcut footer.
+    # Never run modal/blocker hint detection on Codex's free-text model/cwd/thread-title
+    # footer; only reject if a genuine modal hint row appears below the footer.
+    for i in reversed(tail[-16:]):
+        stripped = plain_lines[i].lstrip()
+        if _match_composer_prompt_glyph(stripped, kind) != "›":
+            continue
+        footer_idx: int | None = None
+        last_shortcut_footer_idx: int | None = None
+        for k in range(i + 1, len(plain_lines)):
+            if _is_codex_footer_line(plain_lines[k]):
+                if footer_idx is None:
+                    footer_idx = k
+                if _is_codex_shortcut_footer(plain_lines[k]):
+                    last_shortcut_footer_idx = k
+        if footer_idx is None:
+            continue
+        has_shortcut_footer = last_shortcut_footer_idx is not None
+        scan_start = (last_shortcut_footer_idx + 1) if has_shortcut_footer else (footer_idx + 1)
+        footer_is_status = has_shortcut_footer or _is_composer_status_line(plain_lines[footer_idx])
+        if any(
+            _is_modal_hint_line(plain_lines[k], require_multi=footer_is_status)
+            for k in range(scan_start, len(plain_lines))
+        ):
+            continue
+        body_indices = list(range(i, footer_idx))
+        return _evaluate_composer_lines(raw_lines, body_indices, "›", strip_left_box=False)
+
+    # Layout C: fallback bare bottom prompt glyph (`❯` or `›`) without visible top rule.
+    # Only reject when a genuine modal hint row appears strictly below `cand_idx`.
+    last_idx = tail[-1]
+    cand_idx = last_idx
+    if len(tail) >= 2 and (
+        "? for shortcuts" in plain_lines[last_idx]
+        or plain_lines[last_idx].lstrip().startswith(("← open sidebar", "← for agents"))
+    ):
+        cand_idx = tail[-2]
+    if not any(_is_modal_hint_line(plain_lines[k]) for k in range(cand_idx + 1, len(plain_lines))):
+        glyph = _match_composer_prompt_glyph(plain_lines[cand_idx].lstrip(), kind)
+        if glyph in ("❯", "›"):
+            return _evaluate_composer_lines(raw_lines, [cand_idx], glyph, strip_left_box=False, clipped=True)
+
+    bottom_text = "\n".join(plain_lines[i] for i in tail[-4:])
+    return ComposerState(
+        found=False,
+        has_text=False,
+        composer_text="",
+        fingerprint="bottom:" + output_fingerprint(bottom_text),
+        reliable=False,
+    )
+
+
+def _read_visible_for_input_check(client: HerdrClient, target: str) -> str | None:
+    try:
+        return client.read_agent(target, source="visible", fmt="ansi")
+    except HerdrError:
+        try:
+            return client.read_agent(target, source="visible")
+        except HerdrError:
+            return None
+
+
+def _save_draft_file(orch_dir: Path, text: str) -> Path:
+    drafts_dir = orch_dir / "drafts"
+    drafts_dir.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S-%f")[:-3]
+    dest = drafts_dir / f"{stamp}.txt"
+    suffix = 2
+    while dest.exists():
+        dest = drafts_dir / f"{stamp}-{suffix}.txt"
+        suffix += 1
+    fd, tmp = tempfile.mkstemp(prefix=".draft-", suffix=".txt", dir=drafts_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return dest
+
+
+def _clear_composer_input(
+    client: HerdrClient,
+    target: str,
+    kind: str | None,
+    line_count: int,
+    *,
+    recheck_delay: float = 0.0,
+    wait: Callable[[float], Any] = time.sleep,
+) -> tuple[bool, str]:
+    """Clear the pane's input box safely per CLI kind and verify a recognized empty composer."""
+    def probe_after_clear() -> tuple[str, str]:
+        try:
+            live = client.get_agent(target)
+        except HerdrError as exc:
+            return "abort", f"could not re-check agent state after clear keys: {exc}"
+        if live.status not in ("idle", "done"):
+            return "abort", f"pane became {live.status} after clear keys (possible modal); aborting without extra keys"
+        raw = _read_visible_for_input_check(client, target)
+        if raw is None:
+            return "abort", "could not read visible pane after clear keys; aborting without extra keys"
+        state = extract_composer_state(raw, kind=kind)
+        if not state.found:
+            return "abort", "composer not recognized after clear keys (possible modal/overlay); aborting without extra keys"
+        if not state.has_text:
+            return "empty", ""
+        return "non_empty", ""
+
+    key_sequences = _CLI_CLEAR_LINE_KEYS.get((kind or "").lower(), _DEFAULT_CLEAR_LINE_KEYS)
+    primary_keys = key_sequences[0]
+    try:
+        if line_count <= 1:
+            for seq in key_sequences:
+                client.send_keys(target, *seq)
+                if recheck_delay > 0:
+                    wait(recheck_delay)
+                outcome, detail = probe_after_clear()
+                if outcome == "empty":
+                    return True, ""
+                if outcome == "abort":
+                    return False, detail
+            return False, "composer still non-empty after clear key sequences"
+
+        rounds = min(max(line_count, 2) + 2, 10)
+        client.send_keys(target, *(["down"] * min(line_count, 8)))
+        for idx in range(rounds):
+            keys = primary_keys if idx == 0 else ("backspace", *primary_keys)
+            client.send_keys(target, *keys)
+            if recheck_delay > 0:
+                wait(recheck_delay)
+            outcome, detail = probe_after_clear()
+            if outcome == "empty":
+                return True, ""
+            if outcome == "abort":
+                return False, detail
+        return False, "multi-line composer still non-empty after bounded clear attempts"
+    except HerdrError as exc:
+        return False, f"clear keys failed: {exc}"
+
+
+def _restore_draft_text(client: HerdrClient, pane_id: str, text: str) -> None:
+    """Type saved draft text back into the pane without pressing Enter."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if "\n" not in normalized:
+        client.send_text_to_pane(pane_id, normalized)
+        return
+    lines = normalized.split("\n")
+    for idx, line in enumerate(lines):
+        if line:
+            client.send_text_to_pane(pane_id, line)
+        if idx + 1 < len(lines):
+            client.send_keys(pane_id, "ctrl+j")
+
+
+def _alert_pending_draft(
+    client: HerdrClient,
+    target: str,
+    pending_summary: str,
+    stable_sec: float,
+    reason: str = "",
+) -> None:
+    """Emit a best-effort non-input Herdr notification when an unchanged draft blocks delivery."""
+    mins = max(1, int(round(stable_sec / 60.0)))
+    title = f"orch-watch: {pending_summary}"
+    body = f"Manager ({target}) has an unsent draft unchanged for ~{mins}m"
+    if reason:
+        body += f" ({reason})"
+    body += "; clear or send it to deliver queued updates."
+    try:
+        client.show_notification(title, body=body, sound="request")
+    except HerdrError:
+        pass
+
+
+def check_pane_input_ready(
+    client: HerdrClient,
+    mgr: AgentSnapshot,
+    target: str,
+    guard: InputGuardState,
+    *,
+    orch_dir: Path | None = None,
+    allow_stash: bool = True,
+    now: float | None = None,
+    quiet_sec: float = DEFAULT_INPUT_QUIET_SEC,
+    draft_idle_sec: float = DEFAULT_DRAFT_IDLE_SEC,
+    recheck_delay: float = 0.0,
+    wait: Callable[[float], Any] = time.sleep,
+    context_label: str = "delivery",
+    pending_summary: str = "pending orch events",
+) -> tuple[bool, str, Path | None]:
+    """Return `(True, "", stashed_path)` only when the input box is empty and stable.
+
+    - Changing or recently active input: defers without touching user text.
+    - Non-empty draft unchanged for `draft_idle_sec`: stashes exact text to `.orch/drafts/<ts>.txt`,
+      clears composer safely, re-checks empty, and records `guard.stashed_draft` for later restore.
+    - Unreliable read/clear or stash disabled: keeps waiting and raises a non-input Herdr notification once.
+    - Always performs a second visible read right before returning True to minimize the race window.
+    """
+    ts = time.monotonic() if now is None else now
+    kind = mgr.kind
+    if guard.defer_since is not None and ts < guard.next_check_ts:
+        return False, "", None
+
+    def defer(reason_kind: str, *, remaining_quiet: float | None = None, alerted: bool = False) -> tuple[bool, str, None]:
+        if guard.defer_since is None:
+            guard.defer_since = ts
+            guard.backoff_sec = 1.0
+        max_backoff = 10.0 if alerted else 5.0
+        delay = guard.backoff_sec
+        if remaining_quiet is not None:
+            delay = max(0.2, min(delay, remaining_quiet))
+        guard.next_check_ts = ts + delay
+        if remaining_quiet is None:
+            guard.backoff_sec = min(max_backoff, guard.backoff_sec * 2)
+        return False, f"{context_label} deferred: {reason_kind}", None
+
+    def fallback_wait_and_alert(stable_sec: float, detail: str) -> tuple[bool, str, None]:
+        if guard.defer_since is None:
+            guard.defer_since = ts
+        guard.next_check_ts = ts + 10.0
+        guard.backoff_sec = 10.0
+        if not guard.draft_alerted:
+            guard.draft_alerted = True
+            _alert_pending_draft(client, target, pending_summary, stable_sec, detail)
+            return (
+                False,
+                f"{context_label} still deferred after {int(stable_sec)}s unchanged draft ({detail}); "
+                f"raised non-input alert and continuing to wait without overwriting user input",
+                None,
+            )
+        return False, "", None
+
+    raw1 = _read_visible_for_input_check(client, target)
+    if raw1 is None:
+        return defer("could not read visible pane to verify empty input")
+    state1 = extract_composer_state(raw1, kind=kind)
+
+    # Non-empty screen with unrecognized composer (e.g. modal/overlay/unsupported TUI):
+    # never treat unrecognized as empty for delivery decisions.
+    if raw1.strip() and not state1.found:
+        guard.last_fp = state1.fingerprint
+        guard.last_active_ts = ts
+        if state1.fingerprint != guard.draft_fp:
+            guard.draft_fp = state1.fingerprint
+            guard.draft_unchanged_since = ts
+            guard.draft_alerted = False
+            return defer("composer not recognized (possible modal/overlay)")
+        assert guard.draft_unchanged_since is not None
+        stable_sec = ts - guard.draft_unchanged_since
+        alert_after = draft_idle_sec if draft_idle_sec > 0 else DEFAULT_DRAFT_IDLE_SEC * 2
+        if stable_sec >= alert_after:
+            return fallback_wait_and_alert(stable_sec, "composer not recognized (possible modal/overlay)")
+        return defer("composer not recognized (possible modal/overlay)")
+
+    if state1.has_text:
+        guard.last_fp = state1.fingerprint
+        guard.last_active_ts = ts
+        if state1.fingerprint != guard.draft_fp:
+            guard.draft_fp = state1.fingerprint
+            guard.draft_unchanged_since = ts
+            guard.draft_alerted = False
+            return defer("user is typing in composer")
+        assert guard.draft_unchanged_since is not None
+        stable_sec = ts - guard.draft_unchanged_since
+        if draft_idle_sec <= 0:
+            if stable_sec >= DEFAULT_DRAFT_IDLE_SEC * 2:
+                return fallback_wait_and_alert(stable_sec, "auto-stash disabled")
+            return defer("user has unsent input in composer")
+        if stable_sec < draft_idle_sec:
+            return defer("user has unsent input in composer", remaining_quiet=draft_idle_sec - stable_sec)
+        if guard.draft_alerted:
+            return fallback_wait_and_alert(stable_sec, "draft unchanged; waiting for user to clear or send")
+
+        # Abandoned draft threshold reached: verify once more the user didn't just resume typing.
+        if recheck_delay > 0:
+            wait(recheck_delay)
+        raw2 = _read_visible_for_input_check(client, target)
+        if raw2 is None:
+            return defer("could not re-read visible pane before stashing draft")
+        state2 = extract_composer_state(raw2, kind=kind)
+        if not state2.found:
+            guard.last_fp = state2.fingerprint
+            guard.last_active_ts = ts
+            return defer("composer no longer recognized before stash")
+        if not state2.has_text:
+            guard.draft_fp = None
+            guard.draft_unchanged_since = None
+            guard.draft_alerted = False
+            guard.last_fp = state2.fingerprint
+            guard.last_active_ts = ts
+            return defer("pane input just cleared; waiting for quiet period", remaining_quiet=quiet_sec)
+        if state2.fingerprint != state1.fingerprint:
+            guard.draft_fp = state2.fingerprint
+            guard.draft_unchanged_since = ts
+            guard.draft_alerted = False
+            guard.last_fp = state2.fingerprint
+            guard.last_active_ts = ts
+            return defer("user resumed typing before stash")
+
+        if not allow_stash or orch_dir is None or not state2.reliable or not state2.composer_text:
+            reason = "draft cannot be read reliably" if not state2.reliable else "auto-stash unavailable"
+            return fallback_wait_and_alert(stable_sec, reason)
+
+        # Ensure the Manager did not start a turn while we were checking.
+        try:
+            live_mgr = client.get_agent(target)
+        except HerdrError as exc:
+            return defer(f"could not re-verify manager idle before stash: {exc}")
+        if live_mgr.status not in ("idle", "done"):
+            guard.reset(keep_stashed=True)
+            return False, f"manager became {live_mgr.status}; draft stash skipped", None
+
+        try:
+            draft_path = _save_draft_file(orch_dir, state2.composer_text)
+        except OSError as exc:
+            return fallback_wait_and_alert(stable_sec, f"could not save draft file: {exc}")
+
+        cleared, clear_err = _clear_composer_input(
+            client,
+            target,
+            kind,
+            state2.line_count,
+            recheck_delay=recheck_delay,
+            wait=wait,
+        )
+        if not cleared:
+            return fallback_wait_and_alert(stable_sec, f"{clear_err}; draft saved at {draft_path}")
+
+        guard.stashed_drafts.append(
+            StashedDraft(
+                path=draft_path,
+                text=state2.composer_text,
+                pane_id=live_mgr.pane_id or mgr.pane_id,
+                target=target,
+                kind=kind,
+                stashed_at=ts,
+            )
+        )
+        guard.reset(keep_stashed=True)
+        guard.last_fp = "composer:empty"
+        return True, "", draft_path
+
+    # Composer is currently empty (or placeholder-only).
+    guard.draft_fp = None
+    guard.draft_unchanged_since = None
+    guard.draft_alerted = False
+
+    if guard.last_fp is not None and state1.fingerprint != guard.last_fp:
+        guard.last_fp = state1.fingerprint
+        guard.last_active_ts = ts
+        return defer("pane input recently changed; waiting for quiet period", remaining_quiet=quiet_sec)
+
+    guard.last_fp = state1.fingerprint
+    if guard.last_active_ts is not None:
+        elapsed_quiet = ts - guard.last_active_ts
+        if elapsed_quiet < quiet_sec:
+            return defer("pane input recently active; waiting for quiet period", remaining_quiet=quiet_sec - elapsed_quiet)
+
+    # Pre-send re-check right before injection to minimize the race window with live typing.
+    if recheck_delay > 0:
+        wait(recheck_delay)
+    raw2 = _read_visible_for_input_check(client, target)
+    if raw2 is None:
+        return defer("could not re-read visible pane before sending")
+    state2 = extract_composer_state(raw2, kind=kind)
+    if (raw2.strip() or state1.found) and not state2.found:
+        guard.last_fp = state2.fingerprint
+        guard.last_active_ts = ts
+        return defer("composer not recognized during pre-send check")
+    if state2.has_text:
+        guard.last_fp = state2.fingerprint
+        guard.last_active_ts = ts
+        guard.draft_fp = state2.fingerprint
+        guard.draft_unchanged_since = ts
+        guard.draft_alerted = False
+        return defer("user started typing before send")
+    if state2.fingerprint != state1.fingerprint:
+        guard.last_fp = state2.fingerprint
+        guard.last_active_ts = ts
+        return defer("pane input changed during pre-send check; waiting for quiet period", remaining_quiet=quiet_sec)
+
+    guard.defer_since = None
+    guard.next_check_ts = 0.0
+    guard.backoff_sec = 1.0
+    return True, "", None
+
+
+def try_restore_stashed_draft(
+    client: HerdrClient,
+    guard: InputGuardState,
+    *,
+    recheck_delay: float = 0.0,
+    wait: Callable[[float], Any] = time.sleep,
+) -> tuple[bool, str]:
+    """Restore stashed abandoned draft(s) in order when the Manager is idle with a recognized empty composer."""
+    drafts = list(guard.stashed_drafts)
+    if not drafts:
+        return False, ""
+    latest = drafts[-1]
+    try:
+        mgr = client.get_agent(latest.pane_id or latest.target)
+    except HerdrError:
+        return False, ""
+    if mgr.status not in ("idle", "done"):
+        return False, ""
+    kind = mgr.kind or latest.kind
+    target = mgr.pane_id or latest.target
+    raw1 = _read_visible_for_input_check(client, target)
+    if raw1 is None:
+        return False, ""
+    state1 = extract_composer_state(raw1, kind=kind)
+    if not state1.found or state1.has_text:
+        return False, ""
+    if recheck_delay > 0:
+        wait(recheck_delay)
+    raw2 = _read_visible_for_input_check(client, target)
+    if raw2 is None:
+        return False, ""
+    state2 = extract_composer_state(raw2, kind=kind)
+    if not state2.found or state2.has_text or state2.fingerprint != state1.fingerprint:
+        return False, ""
+    combined_text = "\n".join(item.text for item in drafts)
+    paths_str = ", ".join(item.path.as_posix() for item in drafts)
+    pane_id = mgr.pane_id or latest.pane_id
+    try:
+        _restore_draft_text(client, pane_id, combined_text)
+    except HerdrError as exc:
+        # Never lose the draft: keep all files on disk and clear in-memory retry loop after logging.
+        guard.stashed_drafts.clear()
+        return False, f"failed to restore stashed draft ({exc}); draft preserved at {paths_str}"
+    guard.stashed_drafts.clear()
+    guard.reset(keep_stashed=False)
+    return True, f"restored stashed draft from {paths_str} (without pressing Enter)"
+
+
 @dataclasses.dataclass
 class NotifyGate:
     delivery_ts: float | None = None
@@ -1038,6 +1996,7 @@ class NotifyGate:
     stale_since: float = 0.0
     forced: bool = False
     delivery_fp: str | None = None
+    input_guard: InputGuardState = dataclasses.field(default_factory=InputGuardState)
 
 
 def _visible_fingerprint(client: HerdrClient, target: str) -> tuple[str | None, list[str]]:
@@ -1068,14 +2027,22 @@ def try_notify_manager(
     gate: NotifyGate | None = None,
     now: float | None = None,
     idle_override_sec: float = 20.0,
+    *,
+    quiet_sec: float | None = None,
+    draft_idle_sec: float | None = None,
+    recheck_delay: float | None = None,
+    wait: Callable[[float], Any] | None = None,
 ) -> tuple[bool, str]:
     """Submit once, then confirm Manager activity before reporting delivery."""
     if not pending_events:
         return False, "empty"
     gate = gate or NotifyGate()
     ts = time.monotonic() if now is None else now
-    if gate.delivery_ts is None and gate.error_seq is None and ts < gate.next_retry_ts:
-        return False, "notification backoff"
+    if gate.delivery_ts is None and gate.error_seq is None:
+        if ts < gate.next_retry_ts:
+            return False, "notification backoff"
+        if gate.input_guard.defer_since is not None and ts < gate.input_guard.next_check_ts:
+            return False, ""
     try:
         mgr = client.get_agent(manager_target)
     except HerdrError as exc:
@@ -1129,11 +2096,37 @@ def try_notify_manager(
             client, manager_target, gate, ts, idle_override_sec):
         forced = True
     elif mgr.status not in ("idle", "done"):
+        gate.input_guard.reset(keep_stashed=True)
         return False, f"manager is {mgr.status}; queued {len(pending_events)} event(s)"
     else:
         gate.stale_fp = None
 
-    digest = format_event_digest(pending_events, state_path, gate.hint)
+    base_digest = format_event_digest(pending_events, state_path, gate.hint)
+    ready, defer_reason, stashed_path = check_pane_input_ready(
+        client,
+        mgr,
+        manager_target,
+        gate.input_guard,
+        orch_dir=state_path.parent,
+        allow_stash=not forced,
+        now=ts,
+        quiet_sec=gate.input_guard.quiet_sec if quiet_sec is None else quiet_sec,
+        draft_idle_sec=gate.input_guard.draft_idle_sec if draft_idle_sec is None else draft_idle_sec,
+        recheck_delay=gate.input_guard.recheck_delay if recheck_delay is None else recheck_delay,
+        wait=gate.input_guard.wait if wait is None else wait,
+        context_label="wakeup",
+        pending_summary=f"{len(pending_events)} pending orch event(s)",
+    )
+    if not ready:
+        return False, defer_reason
+
+    if stashed_path is not None:
+        stash_note = f"Note: idle user draft stashed at {stashed_path.as_posix()} and will be restored when you return to idle."
+        combined_hint = f"{gate.hint}\n{stash_note}" if gate.hint else stash_note
+        digest = format_event_digest(pending_events, state_path, combined_hint)
+    else:
+        digest = base_digest
+
     try:
         client.prompt_agent(manager_target, digest, verify=False)
     except HerdrError as exc:
@@ -1157,8 +2150,11 @@ def try_notify_manager(
     gate.forced = forced
     gate.delivery_fp = gate.stale_fp if forced else None
     gate.stale_fp = None
+    gate.input_guard.reset(keep_stashed=True)
     if forced:
         return False, "manager reported working but looks idle (stale Herdr detection); submitted anyway"
+    if stashed_path is not None:
+        return False, f"stashed idle draft at {stashed_path.as_posix()} and submitted; awaiting manager activity"
     return False, "submitted; awaiting manager activity"
 
 
@@ -1699,7 +2695,23 @@ def cmd_resume(args: argparse.Namespace, client: HerdrClient) -> int:
         print(msg)
         return 0
 
-    ready_target(client, args.manager, args.force)
+    mgr = ready_target(client, args.manager, args.force)
+    if not args.force:
+        raw_screen = _read_visible_for_input_check(client, args.manager)
+        if raw_screen is not None and raw_screen.strip():
+            cstate = extract_composer_state(raw_screen, kind=mgr.kind)
+            if cstate.has_text:
+                raise HerdrError(
+                    f"{args.manager} has unsent user input in composer; wait for it to clear or use --force",
+                    code="target_composing",
+                    returncode=3,
+                )
+            if not cstate.found:
+                raise HerdrError(
+                    f"{args.manager} composer is not recognized (possible modal/overlay); inspect the pane or use --force",
+                    code="target_not_ready",
+                    returncode=3,
+                )
     try:
         client.prompt_agent(args.manager, msg, verify=True)
     except HerdrError as exc:
@@ -2530,6 +3542,12 @@ def process_clear_request(
     client: HerdrClient,
     orch_dir: Path,
     wait: Callable[[float], Any] = time.sleep,
+    *,
+    input_guard: InputGuardState | None = None,
+    now: float | None = None,
+    quiet_sec: float = DEFAULT_INPUT_QUIET_SEC,
+    draft_idle_sec: float = DEFAULT_DRAFT_IDLE_SEC,
+    recheck_delay: float = DEFAULT_INPUT_RECHECK_SEC,
 ) -> tuple[str, str]:
     """Execute a Manager's `request-clear` (or `--relaunch-only`) once its current turn ends.
 
@@ -2543,7 +3561,8 @@ def process_clear_request(
     if loaded is None:
         return "none", ""
     req, token = loaded
-    now = time.time()
+    guard = input_guard if input_guard is not None else InputGuardState()
+    now_wall = time.time()
     try:
         requested_at = float(req.get("requested_at") or 0)
     except (TypeError, ValueError):
@@ -2555,7 +3574,7 @@ def process_clear_request(
             failed_at = float(req.get("failed_at") or requested_at)
         except (TypeError, ValueError):
             failed_at = requested_at
-        if now - failed_at > CLEAR_REQUEST_TTL:
+        if now_wall - failed_at > CLEAR_REQUEST_TTL:
             _cas_unlink_clear_request(orch_dir, token)
         return "none", ""
 
@@ -2565,12 +3584,12 @@ def process_clear_request(
             rstart = float(req.get("relaunch_started_at") or requested_at)
         except (TypeError, ValueError):
             rstart = requested_at
-        if isinstance(rpid, int) and rpid > 0 and rpid != os.getpid() and _pid_alive(rpid) and (now - rstart) < CLEAR_RELAUNCH_LEASE:
+        if isinstance(rpid, int) and rpid > 0 and rpid != os.getpid() and _pid_alive(rpid) and (now_wall - rstart) < CLEAR_RELAUNCH_LEASE:
             return "waiting", f"relaunch already in progress (pid {rpid})"
         aborted = {
             **req,
             "phase": "failed",
-            "failed_at": now,
+            "failed_at": now_wall,
             "error": "previous relaunch did not complete",
         }
         if _cas_write_clear_request(orch_dir, token, aborted) is None:
@@ -2581,7 +3600,7 @@ def process_clear_request(
     if not manager:
         _cas_unlink_clear_request(orch_dir, token)
         return "error", "clear request without manager discarded"
-    if now - requested_at > CLEAR_REQUEST_TTL:
+    if now_wall - requested_at > CLEAR_REQUEST_TTL:
         # Never hold wakeups forever (e.g. Herdr misreports the Manager as working).
         if not _cas_unlink_clear_request(orch_dir, token):
             return "waiting", "clear request superseded by newer request"
@@ -2593,6 +3612,8 @@ def process_clear_request(
     except HerdrError as exc:
         return "error", f"clear: manager lookup failed: {exc}"
     if mgr.status not in ("idle", "done") or time.time() - requested_at < 2:
+        if mgr.status not in ("idle", "done"):
+            guard.reset(keep_stashed=True)
         return "waiting", f"clear requested; waiting for {manager} to finish its turn"
 
     spec = resolve_pane_spec(orch_dir, mgr, req)
@@ -2613,10 +3634,37 @@ def process_clear_request(
         proc_info = None
 
     effective_kind = proc_info[1] if proc_info is not None else desired_kind
+    mgr_for_guard = dataclasses.replace(mgr, kind=effective_kind or mgr.kind)
+    stashed_path: Path | None = guard.stashed_draft.path if guard.stashed_draft is not None else None
+
+    def ensure_input_idle(check_target: str, label: str) -> tuple[bool, str]:
+        nonlocal stashed_path
+        ready, defer_reason, sp = check_pane_input_ready(
+            client,
+            mgr_for_guard,
+            check_target,
+            guard,
+            orch_dir=orch_dir,
+            allow_stash=True,
+            now=now,
+            quiet_sec=quiet_sec,
+            draft_idle_sec=draft_idle_sec,
+            recheck_delay=recheck_delay,
+            wait=wait,
+            context_label=label,
+            pending_summary=f"pending {label}",
+        )
+        if sp is not None:
+            stashed_path = sp
+        return ready, defer_reason
+
     mode = str(req.get("mode") or "clear")
     if mode == "relaunch":
         if proc_info is None:
             return "error", f"relaunch: could not inspect CLI argv for {mgr.pane_id}"
+        ready, defer_reason = ensure_input_idle(mgr.pane_id, "relaunch")
+        if not ready:
+            return "waiting", defer_reason
         proc_pid, proc_kind, proc_argv = proc_info
         new_args = rewrite_agent_args(
             proc_kind,
@@ -2638,6 +3686,7 @@ def process_clear_request(
             return "waiting", "clear request superseded by newer request"
         token = relaunching_token
         res = _relaunch_agent_in_place(client, mgr, proc_kind, new_args, proc_pid=proc_pid, wait=wait)
+        guard.reset(keep_stashed=True)
         if not res.ok:
             if res.destructive:
                 _cas_write_clear_request(
@@ -2663,6 +3712,9 @@ def process_clear_request(
     need_slash_model = bool(desired_model and launch_model != desired_model and can_slash_model)
 
     if phase not in ("cleared", "relaunched", "model_set"):
+        ready, defer_reason = ensure_input_idle(mgr.pane_id if should_relaunch else manager, "clear")
+        if not ready:
+            return "waiting", defer_reason
         if should_relaunch:
             assert proc_info is not None
             proc_pid, proc_kind, proc_argv = proc_info
@@ -2686,6 +3738,7 @@ def process_clear_request(
                 return "waiting", "clear request superseded by newer request"
             token = relaunching_token
             res = _relaunch_agent_in_place(client, mgr, proc_kind, new_args, proc_pid=proc_pid, wait=wait)
+            guard.reset(keep_stashed=True)
             if not res.ok:
                 if res.destructive:
                     _cas_write_clear_request(
@@ -2710,6 +3763,7 @@ def process_clear_request(
                 client.prompt_agent(manager, "/clear", verify=False)
             except HerdrError as exc:
                 return "error", f"clear: /clear failed: {exc}"
+            guard.reset(keep_stashed=True)
             phase = "cleared"
             req = {**req, "phase": phase, "cleared_at": time.time()}
             next_token = _cas_write_clear_request(orch_dir, token, req)
@@ -2719,10 +3773,14 @@ def process_clear_request(
             wait(3.0)
 
     if phase == "cleared" and need_slash_model:
+        ready, defer_reason = ensure_input_idle(manager, "clear /model")
+        if not ready:
+            return "waiting", defer_reason
         try:
             client.prompt_agent(manager, f"/model {desired_model}", verify=False)
         except HerdrError as exc:
             return "error", f"clear: /model {desired_model} failed: {exc}"
+        guard.reset(keep_stashed=True)
         phase = "model_set"
         req = {**req, "phase": phase}
         next_token = _cas_write_clear_request(orch_dir, token, req)
@@ -2732,11 +3790,18 @@ def process_clear_request(
         wait(2.0)
 
     target = mgr.pane_id if phase == "relaunched" else manager
-    msg = build_resume_message(orch_dir, target, "上下文已按你的请求清空，这是自动恢复。")
+    ready, defer_reason = ensure_input_idle(target, "clear resume")
+    if not ready:
+        return "waiting", defer_reason
+    extra = "上下文已按你的请求清空，这是自动恢复。"
+    if stashed_path is not None:
+        extra += f"\nNote: idle user draft stashed at {stashed_path.as_posix()} and will be restored when you return to idle."
+    msg = build_resume_message(orch_dir, target, extra)
     try:
         client.prompt_agent(target, msg, verify=True)
     except HerdrError as exc:
         return "error", f"clear: resume prompt failed (will retry): {exc}"
+    guard.reset(keep_stashed=True)
     _cas_unlink_clear_request(orch_dir, token)
     if desired_model and unknown_launch_model and phase == "cleared" and not can_slash_model:
         suffix = f" (launch model unknown; desired={desired_model} unverified)"
@@ -2930,6 +3995,9 @@ def cmd_watch(args: argparse.Namespace, client: HerdrClient) -> int:
     pending_notify: list[WatchEvent] = []
     pending_ack: dict[tuple[str, float | None], WatchEvent] = {}
     gate = NotifyGate()
+    gate.input_guard.draft_idle_sec = getattr(args, "draft_idle_sec", DEFAULT_DRAFT_IDLE_SEC)
+    gate.input_guard.recheck_delay = DEFAULT_INPUT_RECHECK_SEC
+    gate.input_guard.wait = stop_event.wait
     last_notify_reason = ""
     last_clear_msg = ""
     wakeups_since_clear = 0
@@ -2976,11 +4044,19 @@ def cmd_watch(args: argparse.Namespace, client: HerdrClient) -> int:
         if deadline is not None and time.monotonic() >= deadline:
             return 124
         clear_pending = False
+        draft_idle_sec = getattr(args, "draft_idle_sec", DEFAULT_DRAFT_IDLE_SEC)
         if args.notify and task_features:
-            clear_state, clear_msg = process_clear_request(client, orch_dir, stop_event.wait)
+            clear_state, clear_msg = process_clear_request(
+                client,
+                orch_dir,
+                stop_event.wait,
+                input_guard=gate.input_guard,
+                draft_idle_sec=draft_idle_sec,
+            )
             if clear_msg and clear_msg != last_clear_msg and not args.quiet:
                 print(f"[orch-watch] {clear_msg}", file=sys.stderr, flush=True)
-            last_clear_msg = clear_msg
+            if clear_msg or clear_state == "none":
+                last_clear_msg = clear_msg
             if clear_state == "done":
                 wakeups_since_clear = 0
             clear_pending = clear_state in ("waiting", "error")
@@ -3005,6 +4081,21 @@ def cmd_watch(args: argparse.Namespace, client: HerdrClient) -> int:
                     if event.task_id:
                         pending_ack.pop((event.task_id, event.task_dispatched_at), None)
                 gate.confirmed_events.clear()
+        if (
+            args.notify
+            and gate.input_guard.stashed_draft is not None
+            and gate.delivery_ts is None
+            and not pending_notify
+            and not clear_pending
+        ):
+            _restored, restore_msg = try_restore_stashed_draft(
+                client,
+                gate.input_guard,
+                recheck_delay=DEFAULT_INPUT_RECHECK_SEC,
+                wait=stop_event.wait,
+            )
+            if restore_msg and not args.quiet:
+                print(f"[orch-watch] {restore_msg}", file=sys.stderr, flush=True)
         if args.once and once_actionable and not pending_notify:
             return 0
         if args.max_events > 0 and emitted_batches >= args.max_events and not pending_notify:
@@ -3114,6 +4205,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--quiet", action="store_true", help="Suppress stderr status messages.")
     p_watch.add_argument("--clear-after", type=int, default=8,
                          help="After N delivered wakeups since the last /clear, ask the Manager to request-clear (0 disables; default 8).")
+    p_watch.add_argument("--draft-idle-sec", type=float, default=DEFAULT_DRAFT_IDLE_SEC,
+                         help="Seconds an unchanged non-empty Manager input draft waits before being stashed to .orch/drafts/, cleared, and restored when idle (0 disables auto-stash; default 300).")
 
     # request-clear
     p_rc = sub.add_parser(
