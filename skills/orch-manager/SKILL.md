@@ -90,10 +90,10 @@ For `BLOCKED`, inspect the visible worker dialog before sending input and ask th
 You cannot see your token usage, so clear proactively — no user action is needed:
 - Request a clear after each completed batch, after reading large outputs, or when the watcher's wakeup says `Context budget: …` (it counts wakeups since your last clear; default 8, `watch --clear-after N`).
 - Procedure, as the LAST steps of a turn:
-  1. Make `.orch/STATE.md` (<= 100 lines) fully current: running/completed/pending tasks, live pane IDs/names, active decisions (including any constraint the user gave only in chat), exact `Next Action`.
+  1. Make `.orch/STATE.md` (<= 100 lines) fully current: running/completed/pending tasks, live pane IDs/names, active decisions (including any constraint the user gave only in chat), exact `Next Action`. The `manager` row in `## Panes` must state its real `Kind / Model / Effort / Context` (not `-`).
   2. If you created scheduled prompts (`manage_schedule`, `/every`, `/after`), list them, write each one still needed (interval/cron + prompt) into `Next Action` as "recreate after resume", then stop them. Copilot's `/clear` otherwise opens `Cancel active schedules?`; the watcher confirms it (cancelling them), notifies the user and reminds you on resume.
   3. Run `herdr-orch-watch request-clear` and end the turn immediately.
-- The watcher waits for your turn to end, sends `/clear`, then sends the resume prompt (step 7). If `STATE.md` (`## Panes`) or `--model` specifies a model/context that differs from the pane's CLI launch `--model`, the watcher relaunches the CLI in-place with updated flags (or sends `/model <id>`) so `/clear` never reverts to a stale launch model. Any other dialog left open after `/clear` is reported to the user via a Herdr notification (with a screen excerpt) after ~30s instead of waiting silently. To switch the Manager's live CLI `--model` without clearing history, run `herdr-orch-watch request-clear --relaunch-only --resume-session <session_id>`. Use `ensure-watcher --restart` after updating `herdr-orch-watch` to reload the daemon. Wakeups are held meanwhile and delivered afterwards.
+- The watcher waits for your turn to end, sends `/clear`, then sends the resume prompt (step 7). If `STATE.md` (`## Panes`) or `--model` specifies a model/context that differs from the pane's CLI launch `--model`, the watcher relaunches the CLI in-place with updated flags (or sends `/model <id>`) so `/clear` never reverts to a stale launch model. If no model is pinned, `request-clear` pins the Manager's live model and prints a reminder to record it. Any other dialog left open after `/clear` is reported to the user via a Herdr notification (with a screen excerpt) after ~30s instead of waiting silently. To switch the Manager's live CLI `--model` without clearing history, run `herdr-orch-watch request-clear --relaunch-only --resume-session <session_id>`. Use `ensure-watcher --restart` after updating `herdr-orch-watch` to reload the daemon. Wakeups are held meanwhile and delivered afterwards.
 
 ### 7. Resume After `/clear`
 The user does not need to run any CLI. Resuming happens in either of two ways:
@@ -102,7 +102,7 @@ The user does not need to run any CLI. Resuming happens in either of two ways:
 
 The Manager then does, by itself:
 1. Read `.orch/STATE.md`.
-2. `herdr-orch-watch ensure-watcher` (idempotent; restarts the watcher tab only if it is gone).
+2. `herdr-orch-watch ensure-watcher` (idempotent; restarts the watcher tab only if it is gone). If it warns that the Manager runs a different model than `STATE.md` pins (e.g. after a pane was restarted with other flags), run the `request-clear --relaunch-only` command it prints, or fix `STATE.md` if the live model is intended.
 3. `herdr-orch-watch status`; read only new `.orch/reports/<task_id>.md`.
 4. Run `herdr-orch-watch review list` and reconcile `.orch/STATE.md` before redispatching. `/clear`, new task IDs, worker replacement and gate closure never reset round counts or authorize follow-up. Recreate any scheduled prompts that `Next Action` lists, then continue from `Next Action`.
 
