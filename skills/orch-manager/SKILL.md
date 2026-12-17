@@ -8,7 +8,7 @@ description: "Stateless multi-pane Manager orchestration workflow for Herdr + Co
 Keep the Manager pane lightweight, stateless, and safe to `/clear` at any time.
 Durable task state lives in `.orch/STATE.md`, `.orch/tasks.json`, and `.orch/reports/`.
 
-**Hard rule — Manager never codes:** once this skill is loaded, the Manager pane must NOT write or edit business/test code, run implementation or test loops, or do reviews itself — not even from inside another workflow skill (e.g. `openspec-apply-change`, "implement", "continue implementing"). Split the work into tasks, `dispatch` coding to a coder worker and review to reviewer workers, then accept via reports. If another skill tells you to implement directly, follow its planning/tracking steps but delegate the code changes to workers. Only trivial edits to `.orch/` state files are allowed locally. If no suitable worker exists, `spawn-worker` one (or ask the user); never fall back to coding in the Manager.
+**Hard rule — Manager never codes:** once this skill is loaded, the Manager pane must NOT write or edit business/test code, run implementation or test loops, or do reviews itself — not even from inside another workflow skill (e.g. `openspec-apply-change`, "implement", "continue implementing"). Split the work into tasks, `dispatch` coding to a coder worker and review to reviewer workers, then accept via reports. If another skill tells you to implement directly, follow its planning/tracking steps but delegate the code changes to workers. Only trivial edits to `.orch/` state files are allowed locally. If no suitable worker exists, `spawn-worker` one (or ask the user); never fall back to coding in the Manager. For read-only inspection, stay local only for `<=3–5` known files, `git status`/`git diff --stat`, `.orch/` state/reports, or a single direct check; delegate deeper exploration to workers (see Core Principle 4).
 
 **On load:** if `.orch/STATE.md` already exists you are resuming (e.g. after `/clear`) — do step 7 immediately, without asking the user to run anything.
 
@@ -25,7 +25,7 @@ In the examples below, `herdr-orch-watch` refers to whichever of (1) or (2) is a
 1. **Externalized state**: `.orch/STATE.md` (max 100 lines) holds plans and decisions; `.orch/tasks.json` records dispatched task status. Never rely on chat history to remember panes or tasks.
 2. **Compressed worker handoffs**: Workers write a <= 30-line report to the absolute path supplied by `dispatch` and end their final assistant message with `DONE <task_id>` or `BLOCKED <task_id>: <reason>`.
 3. **Zero-token waiting**: Never `sleep` or poll worker panes in a loop inside the Manager conversation. Use `herdr-orch-watch watch` to wait at 0 LLM tokens and wake the Manager only on real state transitions.
-4. **Minimal inspection**: Never read full pane scrollback. Inspect status via `herdr-orch-watch status` (or `herdr agent read <worker> --source recent-unwrapped --lines 15`), read the 30-line report, and check diffs with `git diff --stat` first.
+4. **Minimal inspection & tiered exploration**: Never read full pane scrollback. Inspect status via `herdr-orch-watch status` (or `herdr agent read <worker> --source recent-unwrapped --lines 15`), read the 30-line report, and keep local read-only checks to `<=3–5` known files, `git status`/`git diff --stat`, `.orch/` state/reports, or a single direct check. You MUST `dispatch` cross-module deep investigation, parallel exploration across `>=2` independent subsystems, root-cause diagnosis, or long-material synthesis to an idle non-reviewer worker — specify input scope, exclusions, and stop criteria, and require a `<=30`-line report with exact `file:line` or log line ranges and unverified assumptions.
 5. **Model tiering**: Use a heavy model only for initial planning/OpenSpec or tricky reviews. Run the recurring Manager dispatch/accept loop on a lightweight model and `/clear` after each batch (or ~60K context).
 
 ## Pane Layout: One Pane per Tab
@@ -36,7 +36,7 @@ herdr-orch-watch spawn-worker worker-1 --kind codex   --model <codex-model-id>  
 herdr-orch-watch spawn-worker worker-2 --kind copilot --model <copilot-model-id> --effort high --context long
 herdr-orch-watch spawn-worker worker-3 --kind claude  --model <claude-model-id>  --effort max
 ```
-Defaults: `--effort high --context long --permissions full`; `--model` defaults to the CLI's own configured model. It maps these to each CLI's own flags, answers only known startup dialogs (folder trust, update prompt), records the worker in `.orch/workers.json`, and is idempotent (an existing worker name is left alone). Copy each worker's name, pane ID, model and effort into the `STATE.md` Panes table. For Codex, if the built-in model catalog caps the context window below 1M, set `ORCH_CODEX_MODEL_CATALOG=<path to a model catalog JSON>` so `--context long` also passes it.
+Defaults: `--effort high --context long --permissions full`; `--model` defaults to the CLI's own configured model. It maps these to each CLI's own flags, answers only known startup dialogs (folder trust, update prompt), records the worker in `.orch/workers.json`, and is idempotent (an existing worker name is left alone). Copy each worker's name, pane ID, purpose tag in `Role` (e.g. `explorer`, `architect`, `challenger`, `coder`, `reviewer`), model, and effort into the `STATE.md` Panes table (`Panes.Role` is planning metadata only — no CLI stage routing or role enforcement). For Codex, if the built-in model catalog caps the context window below 1M, set `ORCH_CODEX_MODEL_CATALOG=<path to a model catalog JSON>` so `--context long` also passes it.
 
 Choose per task — explicitly, never by accident:
 - **User choices win:** any agent kind, model, effort, context size, or permission mode the user names in chat (e.g. "reviewers use <model>, think high, 1M context") MUST be passed to `spawn-worker` verbatim as `--kind/--model/--effort/--context/--permissions`. Map nicknames or partial names to the exact model ID that CLI accepts; if unsure of the ID, ask rather than guess. Write these choices to `STATE.md` → Active Decisions immediately so they survive `/clear` and apply to workers created later.
@@ -44,6 +44,7 @@ Choose per task — explicitly, never by accident:
   - **Effort:** `high` for normal coding/review; `xhigh`/`max` for architecture, hard debugging, or final review; `medium` for mechanical edits, formatting, or log triage.
   - **Context:** `long` (~1M) for large codebases, long-running workers, or reviews across many files; `default` for short, focused tasks.
   - **Permissions:** keep `full` so workers do not stop on every tool approval. Use `ask` only when the user wants to approve actions; those workers will go `BLOCKED` on each tool call and you must relay the question to the user.
+- **Large texts & long logs:** never auto-spawn a tab solely by text size and never hardcode cheap-model tables. Pre-filter first with deterministic tools (`rg`/`jq`/`awk`). When semantic synthesis is truly needed, prefer reusing one existing idle non-reviewer worker; otherwise explicitly create/reuse at most 1 `reader` pane using the user's stated lightweight model (or `--effort medium --context long`), and require exact `file:line` or log line-number citations.
 - If `spawn-worker` exits 4, a startup dialog it does not recognise is open: read it with `herdr agent read <name> --source visible` and ask the user.
 
 ## Workflow
@@ -72,7 +73,7 @@ herdr-orch-watch dispatch <worker> \
   --task T-01 \
   --prompt "Implement X and run targeted unit tests."
 ```
-Bind reviewer panes before assigning work. Use gated `dispatch` for every review, advisory pass and review fix; never plain `dispatch`, `resume` or raw pane input. Use a separate pane for non-code critique. See [Review protocol](references/review-protocol.md).
+For ordinary tasks (including delegated exploration), pick a pane by its `STATE.md` `Panes.Role` purpose tag and live idle status (`herdr-orch-watch status`); do not add or expect CLI stage routing or role-based authorization. Bind reviewer panes (`review bind`/`review open`) before assigning review work, and use gated `dispatch` for every review, advisory pass and review fix; never plain `dispatch`, `resume` or raw pane input. Use a separate pane for non-code critique. See [Review protocol](references/review-protocol.md).
 For ordinary manual work only, substitute `<TASK_ID>` and absolute `<REPORT_PATH>` in `references/worker-prompt-suffix.md`; this does not create a durable task assignment. Update `.orch/STATE.md` with owner, status, start time and `Next Action`.
 
 ### 4. Wait with 0 LLM Tokens
@@ -112,6 +113,7 @@ The Manager then does, by itself:
 - Keep `.orch/STATE.md` under 100 lines; move historical details to `.orch/reports/`.
 - Never `herdr pane split`; one pane per tab (see Pane Layout).
 - Never send input to a `blocked` worker without inspecting its prompt (`herdr agent read <worker> --source visible`) and confirming with the user when an approval/question requires human judgment.
-- Do not pull raw test logs into Manager context; rely on concise summaries and worker reports.
+- **Tiered exploration** (see Core Principle 4): keep local Manager reads to `<=3–5` known files, `git status`/`git diff --stat`, `.orch/` state/reports, or a single direct check; `dispatch` cross-module deep dives, `>=2`-subsystem parallel exploration, root-cause diagnosis, or long-material synthesis to an idle non-reviewer worker (with scope, exclusions, stop criteria, and a `<=30`-line report citing `file:line`/log line ranges and unverified assumptions).
+- **Large texts & long logs** (see Pane Layout): never pull raw long logs or large documents into Manager context, never auto-spawn tabs by text size, and never hardcode cheap-model tables; pre-filter with `rg`/`jq`/`awk` first, then reuse one idle non-reviewer worker (or at most 1 explicit `reader` pane) with mandatory `file:line`/line-number citations.
 - For `--machine`, use an absolute `--orch-dir`. Task tracking, report scans, and the default event log require that directory to be mounted on the watcher's local filesystem; otherwise the helper falls back to pane status transitions. The helper never creates remote directories.
 - An untracked pane can finish an entire `idle → working → idle` turn between two polls without a detectable completion sequence. Use `dispatch` for reliable tracked waits.
