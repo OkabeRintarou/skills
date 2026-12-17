@@ -55,3 +55,5 @@
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+GitHub Actions（`.github/workflows/ci.yml`）会在推送到 `main` 和每个 PR（包括 stacked PR）上，用 Python 3.10 / 3.12 / 3.13 运行语法检查和上述测试。
