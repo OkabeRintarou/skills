@@ -2826,6 +2826,10 @@ def _ensure_watcher_locked(args: argparse.Namespace, client: HerdrClient, orch_d
         print("Error: --manager is required outside a Herdr pane", file=sys.stderr)
         return 2
     mgr = client.get_agent(manager)
+    if not args.dry_run:
+        drift = manager_model_drift(client, orch_dir, mgr)
+        if drift:
+            print(f"Warning: {drift}", file=sys.stderr)
 
     record: dict[str, Any] = {}
     try:
@@ -3320,6 +3324,88 @@ def extract_argv_model_context(kind: str, argv: Sequence[str]) -> tuple[str, str
     if kind == "copilot" and not context:
         context = "default"
     return model, context
+
+
+def copilot_live_session(pid: int | None) -> tuple[str, str]:
+    """Return `(session_id, current_model)` of a local Copilot CLI process.
+
+    Copilot holds `session-state/<sid>/inuse.<pid>.lock` for its live session (the lock moves on
+    `/clear`), and `events.jsonl` records `/model` switches that its launch argv does not show.
+    """
+    if not pid:
+        return "", ""
+    home = Path(os.environ.get("COPILOT_HOME") or "~/.copilot").expanduser()
+    locks: list[tuple[float, Path]] = []
+    for lock in home.glob(f"session-state/*/inuse.{pid}.lock"):
+        try:
+            locks.append((lock.stat().st_mtime, lock))
+        except OSError:
+            continue
+    if not locks:
+        return "", ""
+    session_dir = max(locks)[1].parent
+    model = ""
+    try:
+        with (session_dir / "events.jsonl").open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if "selectedModel" not in line and "newModel" not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                data = event.get("data") if isinstance(event, dict) else None
+                if not isinstance(data, dict):
+                    continue
+                etype = event.get("type")
+                if etype in ("session.start", "session.resume") and data.get("selectedModel"):
+                    model = str(data["selectedModel"])
+                elif etype == "session.model_change" and data.get("newModel"):
+                    model = str(data["newModel"])
+    except OSError:
+        pass
+    return session_dir.name, model
+
+
+def detect_live_model(client: HerdrClient, pane_id: str, kind_hint: str = "") -> tuple[str, str, str]:
+    """Return `(kind, model, session_id)` for the agent CLI in `pane_id`.
+
+    Uses the live Copilot session model when it can be read locally, else the CLI launch `--model`.
+    """
+    try:
+        info = client.pane_process_info(pane_id)
+    except HerdrError:
+        return "", "", ""
+    proc = find_agent_process(info, kind_hint)
+    if proc is None:
+        return "", "", ""
+    pid, kind, argv = proc
+    model, _ctx = extract_argv_model_context(kind, argv)
+    session_id = ""
+    if kind == "copilot" and not client.machine and client.runner is default_runner:
+        session_id, live = copilot_live_session(pid)
+        if live and live != "auto":
+            model = live
+    return kind, model, session_id
+
+
+def manager_model_drift(client: HerdrClient, orch_dir: Path, mgr: AgentSnapshot) -> str:
+    """Describe a mismatch between the Manager's live model and the one pinned in STATE.md/workers.json."""
+    spec = resolve_pane_spec(orch_dir, mgr)
+    kind, live, session_id = detect_live_model(client, mgr.pane_id, spec.get("kind") or mgr.kind or "")
+    if not live:
+        return ""
+    target = mgr.name or mgr.pane_id
+    desired = spec.get("model", "")
+    if not desired:
+        return (f"STATE.md `## Panes` pins no model for {target} (live: {kind} / {live}); fill in its "
+                f"`Kind / Model / Effort / Context` so /clear and relaunches keep it")
+    if desired == live:
+        return ""
+    relaunch = cli_parts() + ["request-clear", "--orch-dir", str(orch_dir), "--manager", target, "--relaunch-only"]
+    relaunch += ["--resume-session", session_id or "<session-id>"]
+    return (f"{target} runs model {live} but STATE.md/workers.json pin {desired}; to switch without losing "
+            f"history run `{shlex.join(relaunch)}` (or fix STATE.md if {live} is intended)")
 
 
 def rewrite_agent_args(
@@ -3969,6 +4055,22 @@ def cmd_request_clear(args: argparse.Namespace, client: HerdrClient) -> int:
         val = getattr(args, key, "") or ""
         if val:
             payload[key] = val
+    if not payload.get("model"):
+        try:
+            mgr = client.get_agent(manager)
+        except HerdrError:
+            mgr = None
+        if mgr is not None and not resolve_pane_spec(orch_dir, mgr).get("model"):
+            # Without a pinned model a relaunch or `/clear` may fall back to the CLI's launch/default model.
+            _kind, live_model, _sid = detect_live_model(client, mgr.pane_id, mgr.kind or "")
+            if live_model and live_model != "auto":
+                payload["model"] = live_model
+                print(f"Note: STATE.md pins no model for {manager}; pinned its live model {live_model} for this clear. "
+                      f"Record it in STATE.md `## Panes` (Kind / Model / Effort / Context).", file=sys.stderr)
+        elif mgr is not None:
+            drift = manager_model_drift(client, orch_dir, mgr)
+            if drift:
+                print(f"Warning: {drift}", file=sys.stderr)
     _write_clear_request(orch_dir, payload)
     if relaunch_only:
         print(f"Relaunch requested for {manager}. End your turn now: the watcher will relaunch the CLI in-place with updated flags.")

@@ -10,7 +10,7 @@
 ## Panes
 | Name | Pane ID | Role | Kind / Model / Effort / Context | Worktree / Branch | Status | Current Task |
 | --- | --- | --- | --- | --- | --- | --- |
-| manager | - | orchestrator | - | main | active | - |
+| manager | <pane-id> | orchestrator | <kind> / <model-id> / <effort> / <context> | main | active | - |
 | watcher | - | watcher | - | main | stopped | - |
 | worker-1 | - | implementer | <kind> / <model-id> / high / long | - | idle | - |
 

@@ -1464,6 +1464,39 @@ class SelfClearTests(unittest.TestCase):
         self.assertEqual(self.fake.prompts, [])
         self.assertTrue(json.loads(path.read_text())["modal_alerted"])
 
+    def test_request_clear_pins_live_model_when_state_md_has_none(self) -> None:
+        self._write_state_md("w1:p1", "copilot / - / - / -")
+        self.fake.panes["w1:p1"] = {"workspace_id": "w1", "procs": [{
+            "pid": 4242, "argv": ["copilot", "--model", "gemini-4-hydrogen", "--allow-all"], "cwd": "/"}]}
+        self.fake.panes["w1:p9"] = {"workspace_id": "w1", "procs": [{
+            "argv": ["herdr-orch-watch", "watch", "--orch-dir", str(self.orch_dir), "--notify", "manager"], "cwd": "/"}]}
+        (self.orch_dir / "watcher.json").write_text(json.dumps({"pane_id": "w1:p9"}), encoding="utf-8")
+        args = mod.build_parser().parse_args(["request-clear", "--orch-dir", str(self.orch_dir), "--manager", "manager"])
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(mod.cmd_request_clear(args, self.client), 0)
+        self.assertEqual(json.loads((self.orch_dir / mod.CLEAR_REQUEST).read_text())["model"], "gemini-4-hydrogen")
+        self.assertIn("pins no model", err.getvalue())
+
+    def test_manager_model_drift_reports_live_copilot_session_model(self) -> None:
+        self._write_state_md("w1:p1", "copilot / gemini-4-hydrogen / high / long")
+        home = self.tmp / "copilot-home"
+        sdir = home / "session-state" / "sid-live"
+        sdir.mkdir(parents=True)
+        (sdir / "inuse.4242.lock").write_text("4242", encoding="utf-8")
+        (sdir / "events.jsonl").write_text(
+            json.dumps({"type": "session.start", "data": {"selectedModel": "gemini-4-hydrogen"}}) + "\n"
+            + json.dumps({"type": "session.model_change", "data": {"newModel": "claude-opus-5.5"}}) + "\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"COPILOT_HOME": str(home)}):
+            self.assertEqual(mod.copilot_live_session(4242), ("sid-live", "claude-opus-5.5"))
+        self.fake.panes["w1:p1"] = {"workspace_id": "w1", "procs": [{
+            "pid": 4242, "argv": ["copilot", "--model", "claude-opus-5.5", "--resume=sid-live"], "cwd": "/"}]}
+        drift = mod.manager_model_drift(self.client, self.orch_dir, self.client.get_agent("manager"))
+        self.assertIn("runs model claude-opus-5.5 but STATE.md/workers.json pin gemini-4-hydrogen", drift)
+        self.assertIn("--relaunch-only", drift)
+
     def test_unknown_launch_model_uses_slash_model_without_relaunch(self) -> None:
         for kind, model in (("copilot", "claude-haiku-4.5"), ("claude", "claude-opus-5.5")):
             with self.subTest(kind=kind):
