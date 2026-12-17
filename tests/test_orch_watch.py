@@ -341,6 +341,19 @@ COPILOT_APPROVAL_DIALOG = """ ● Verify hello.txt content and byte count
 │ ↑/↓ to navigate · enter to select · esc to cancel │
 ╰──────────────────────────────────────────────╯
 """
+# Copilot CLI 1.0.128 confirmation shown by /clear while /every, /after or manage_schedule prompts are active.
+COPILOT_CANCEL_SCHEDULES_DIALOG = """ ● Previous reply.
+╭──────────────────────────────────────────────╮
+│ Cancel active schedules?                     │
+│                                              │
+│ This will cancel 2 active schedules.         │
+│                                              │
+│ ❯ 1. Yes, clear and cancel schedules         │
+│   2. Cancel (Esc)                            │
+│                                              │
+│ ↑/↓ to navigate · enter to select · esc to cancel │
+╰──────────────────────────────────────────────╯
+"""
 # Phrases Herdr's copilot/codex/claude manifests match anywhere in recent output.
 HERDR_TRIGGERS = ["esc to cancel", "esc cancel", "esc again to cancel", "esc interrupt", "enter to select",
                   "[y/n]", "yes (y)", "do you want to", "would you like to", "waiting for permission",
@@ -1419,6 +1432,37 @@ class SelfClearTests(unittest.TestCase):
             f"| manager | {pane_id} | orchestrator | {spec_cell} | active |\n",
             encoding="utf-8",
         )
+
+    def test_clear_confirms_copilot_cancel_schedules_dialog_and_tells_manager(self) -> None:
+        self.fake.agents[0]["agent_status"] = "blocked"
+        self.fake.reads["manager"] = COPILOT_CANCEL_SCHEDULES_DIALOG
+        path = self.write_request(phase="cleared", cleared_at=time.time())
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "waiting", msg)
+        self.assertEqual(self.fake.keys, [["manager", "enter"]])
+        self.assertEqual(len(self.fake.notifications), 1)
+        self.assertEqual(json.loads(path.read_text())["dialogs_answered"], 1)
+
+        self.fake.reads["manager"] = _copilot_screen("")
+        state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+        self.assertEqual(state, "done", msg)
+        self.assertEqual(len(self.fake.prompts), 1)
+        self.assertIn("cancelled active schedules (2)", self.fake.prompts[0][1])
+        self.assertFalse(path.exists())
+
+    def test_unknown_post_clear_dialog_alerts_once_without_pressing_keys(self) -> None:
+        self.fake.agents[0]["agent_status"] = "blocked"
+        self.fake.reads["manager"] = COPILOT_APPROVAL_DIALOG
+        path = self.write_request(phase="cleared", cleared_at=time.time() - mod.CLEAR_MODAL_ALERT_SEC - 1)
+        for _ in range(2):
+            state, msg = mod.process_clear_request(self.client, self.orch_dir, lambda _s: None)
+            self.assertEqual(state, "waiting")
+            self.assertIn("user notified", msg)
+            self.assertIn("hello.txt", msg)
+        self.assertEqual(self.fake.keys, [])
+        self.assertEqual(len(self.fake.notifications), 1)
+        self.assertEqual(self.fake.prompts, [])
+        self.assertTrue(json.loads(path.read_text())["modal_alerted"])
 
     def test_unknown_launch_model_uses_slash_model_without_relaunch(self) -> None:
         for kind, model in (("copilot", "claude-haiku-4.5"), ("claude", "claude-opus-5.5")):

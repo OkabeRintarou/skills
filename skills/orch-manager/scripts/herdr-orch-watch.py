@@ -2912,6 +2912,19 @@ AGENT_NAME_MAX_LEN = 32
 MAX_RELAUNCH_NAME_ATTEMPTS = 5
 _PRE_SEND_EXIT_ERROR_CODES = ("binary_not_found", "not_found", "agent_blocked", "server_not_running")
 
+# Confirmation dialogs a CLI opens in response to the watcher's own `/clear`: (pattern, keys, note).
+# Copilot CLI asks "Cancel active schedules?" ("This will cancel N active schedules.") when /every,
+# /after or manage_schedule prompts are active; the preselected first item is "Yes, clear and cancel
+# schedules". The Manager asked for the clear and must have recorded schedules to recreate in
+# STATE.md, so the watcher confirms it, notifies the user and tells the resumed Manager.
+CLEAR_DIALOGS = [
+    (re.compile(r"Cancel active schedules\?", re.I), ["enter"], "/clear cancelled active schedules"),
+]
+_CLEAR_SCHEDULE_COUNT_RE = re.compile(r"will cancel\s+(\d+)\s+active schedules?", re.I)
+MAX_CLEAR_DIALOG_ANSWERS = 3
+# After this long on an unrecognized post-/clear dialog, alert the user once instead of deferring silently.
+CLEAR_MODAL_ALERT_SEC = 30.0
+
 
 @dataclasses.dataclass(frozen=True)
 class _ClearRequestToken:
@@ -3426,6 +3439,15 @@ def wait_until_agent_ready(
         wait(1.0)
 
 
+def _visible_excerpt(client: HerdrClient, target: str, max_lines: int = 4) -> str:
+    try:
+        screen = client.read_agent(target, source="visible")
+    except HerdrError:
+        return ""
+    lines = extract_tail_excerpt(_ANSI_RE.sub("", screen), max_lines=max_lines, status="blocked") if screen.strip() else []
+    return sanitize_for_agent_ui(" // ".join(lines))
+
+
 def _relaunch_agent_in_place(
     client: HerdrClient,
     mgr: AgentSnapshot,
@@ -3464,7 +3486,11 @@ def _relaunch_agent_in_place(
                 wait(0.5)
 
     if not pane_is_idle_shell(client, mgr.pane_id):
-        return RelaunchResult(False, f"pane {mgr.pane_id} did not return to idle shell after /exit", destructive=True)
+        excerpt = _visible_excerpt(client, mgr.pane_id)
+        detail = f"pane {mgr.pane_id} did not return to idle shell after /exit"
+        if excerpt:
+            detail += f" (screen: {excerpt})"
+        return RelaunchResult(False, detail, destructive=True)
 
     taken = _list_taken_agent_names(client)
     agent_name = ""
@@ -3536,6 +3562,81 @@ def relaunch_agent_in_place(
         client, mgr, kind, new_args, proc_pid=proc_pid, wait=wait, start_timeout=start_timeout
     )
     return res.ok, res.detail
+
+
+def _notify_clear(client: HerdrClient, title: str, body: str) -> None:
+    try:
+        client.show_notification(title, body=body, sound="request")
+    except HerdrError:
+        pass
+
+
+def _handle_post_clear_screen(
+    client: HerdrClient,
+    orch_dir: Path,
+    req: dict[str, Any],
+    token: _ClearRequestToken,
+    target: str,
+    manager: str,
+    kind: str | None,
+    status: str,
+    now_wall: float,
+) -> tuple[tuple[str, str] | None, dict[str, Any], _ClearRequestToken]:
+    """Answer known confirmation dialogs after our `/clear`, or alert once on an unknown one.
+
+    Returns `(outcome, req, token)`; `outcome` is None when the resume flow may continue.
+    """
+    raw = _read_visible_for_input_check(client, target)
+    if raw is None or not raw.strip():
+        if status == "blocked":
+            return ("waiting", f"clear resume waiting: {target} is blocked"), req, token
+        return None, req, token
+    if extract_composer_state(raw, kind=kind).found and status != "blocked":
+        return None, req, token
+
+    plain = _ANSI_RE.sub("", raw)
+    answered = int(req.get("dialogs_answered") or 0)
+    for pattern, keys, note in CLEAR_DIALOGS:
+        if answered >= MAX_CLEAR_DIALOG_ANSWERS or not pattern.search(plain):
+            continue
+        count = _CLEAR_SCHEDULE_COUNT_RE.search(plain)
+        if count:
+            note = f"{note} ({count.group(1)})"
+        try:
+            client.send_keys(target, *keys)
+        except HerdrError as exc:
+            return ("error", f"clear: could not answer dialog on {target} ({note}): {exc}"), req, token
+        notes = [str(n) for n in req.get("clear_notes") or []]
+        if note not in notes:
+            notes.append(note)
+        new_req = {**req, "dialogs_answered": answered + 1, "clear_notes": notes}
+        new_token = _cas_write_clear_request(orch_dir, token, new_req)
+        if new_token is None:
+            return ("waiting", "clear request superseded while answering a dialog"), req, token
+        _notify_clear(client, f"orch-watch: {manager} /clear", f"{note}; the resumed Manager will be told to recreate them from STATE.md.")
+        return ("waiting", f"clear: answered CLI dialog on {target}: {note}"), new_req, new_token
+
+    excerpt = sanitize_for_agent_ui(" // ".join(extract_tail_excerpt(plain, status="blocked"))) or "unrecognized screen"
+    try:
+        since = now_wall - float(req.get("cleared_at") or req.get("requested_at") or now_wall)
+    except (TypeError, ValueError):
+        since = 0.0
+    if since >= CLEAR_MODAL_ALERT_SEC and not req.get("modal_alerted"):
+        new_req = {**req, "modal_alerted": True}
+        new_token = _cas_write_clear_request(orch_dir, token, new_req)
+        if new_token is None:
+            return ("waiting", "clear request superseded while alerting"), req, token
+        req, token = new_req, new_token
+        _notify_clear(
+            client,
+            f"orch-watch: {manager} needs you",
+            f"/clear left a dialog open on {target}: {excerpt}. Answer it in that pane; the watcher then resumes the Manager.",
+        )
+    if req.get("modal_alerted"):
+        return ("waiting", f"clear resume blocked by a dialog on {target} (user notified): {excerpt}"), req, token
+    if status == "blocked":
+        return ("waiting", f"clear resume waiting: dialog on {target}: {excerpt}"), req, token
+    return None, req, token
 
 
 def process_clear_request(
@@ -3611,7 +3712,9 @@ def process_clear_request(
         mgr = client.get_agent(lookup_target)
     except HerdrError as exc:
         return "error", f"clear: manager lookup failed: {exc}"
-    if mgr.status not in ("idle", "done") or time.time() - requested_at < 2:
+    # After our own /clear a CLI confirmation dialog can make Herdr report the pane as blocked.
+    post_clear = phase in ("cleared", "model_set", "relaunched")
+    if (mgr.status not in ("idle", "done") and not (post_clear and mgr.status == "blocked")) or time.time() - requested_at < 2:
         if mgr.status not in ("idle", "done"):
             guard.reset(keep_stashed=True)
         return "waiting", f"clear requested; waiting for {manager} to finish its turn"
@@ -3694,6 +3797,7 @@ def process_clear_request(
                     token,
                     {**relaunching_req, "phase": "failed", "failed_at": time.time(), "error": res.detail},
                 )
+                _notify_clear(client, f"orch-watch: {manager} relaunch failed", res.detail)
             else:
                 _cas_write_clear_request(orch_dir, token, req)
             return "error", f"relaunch: {res.detail}"
@@ -3746,6 +3850,7 @@ def process_clear_request(
                         token,
                         {**relaunching_req, "phase": "failed", "failed_at": time.time(), "error": res.detail},
                     )
+                    _notify_clear(client, f"orch-watch: {manager} relaunch failed", res.detail)
                 else:
                     _cas_write_clear_request(orch_dir, token, req)
                 return "error", f"clear relaunch failed: {res.detail}"
@@ -3772,6 +3877,16 @@ def process_clear_request(
             token = next_token
             wait(3.0)
 
+    if phase in ("cleared", "model_set", "relaunched"):
+        screen_target = mgr.pane_id if phase == "relaunched" else manager
+        outcome, req, token = _handle_post_clear_screen(
+            client, orch_dir, req, token, screen_target, manager, effective_kind or mgr.kind, mgr.status, now_wall
+        )
+        if outcome is not None:
+            if outcome[0] == "waiting":
+                guard.reset(keep_stashed=True)
+            return outcome
+
     if phase == "cleared" and need_slash_model:
         ready, defer_reason = ensure_input_idle(manager, "clear /model")
         if not ready:
@@ -3794,6 +3909,12 @@ def process_clear_request(
     if not ready:
         return "waiting", defer_reason
     extra = "上下文已按你的请求清空，这是自动恢复。"
+    clear_notes = [str(n) for n in req.get("clear_notes") or []]
+    if clear_notes:
+        extra += (
+            f"\nwatcher 在 /clear 时自动确认了 CLI 弹窗：{'; '.join(clear_notes)}。"
+            "请按 STATE.md 的 Next Action 重建需要的定时任务（manage_schedule / /every / /after）。"
+        )
     if stashed_path is not None:
         extra += f"\nNote: idle user draft stashed at {stashed_path.as_posix()} and will be restored when you return to idle."
     msg = build_resume_message(orch_dir, target, extra)
