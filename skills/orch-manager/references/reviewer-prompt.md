@@ -1,7 +1,12 @@
-# Review Assignment
-
-Review the pinned SHA read-only against the frozen scope. R1: report only in-scope proved blockers. R2+: mark frozen IDs `FIXED` or `OPEN`, flag still-failing prior probes, and give previous/current proved blocker counts. Report a new `REGRESSION` only with the same probe/trace passing on the previous SHA, failing on the candidate, and identifying the causal fix hunk. Use `D<round>-<id>`. Label pre-existing or speculative notes `NEW`, not blockers. Do not widen scope or fault assumptions.
-
-Report ID, severity, SHA, `file:line`, expected vs. actual impact and a probe with assertion/output and exit status or a deterministic trace (≤10 lines). Critical means a reachable core service failure without safe workaround, irreversible material loss/corruption, or material unauthorized access/control/disclosure. High means demonstrated material failure with bounded impact or a safe workaround. Assume single faults unless scope says otherwise. Explicitly verify prior Critical IDs on this SHA.
-
-Give `PASS` or `FAIL`; advisory gives `ADVISORY`, no vote and no follow-up. Report any demonstrated Critical even after gate closure. Prioritize Criticals within the 30-line report; link evidence for overflow IDs.
+<!-- SECTION:COMMON -->
+# Review
+Read-only review of pinned SHA vs frozen scope; do not widen scope or fault assumptions (single faults unless stated).
+Finding proof: ID, severity, SHA, `file:line`, expected vs actual impact, plus executed probe (assertion/output + exit status) or <=10L deterministic trace.
+Severity: Critical = reachable core service failure without safe workaround, irreversible material data loss/corruption, or material unauthorized access/control/disclosure; High = demonstrated material failure with bounded impact or safe workaround.
+Prioritize Criticals within the 30L report (link overflow evidence); report any demonstrated Critical even after gate closure.
+<!-- SECTION:R1 -->
+R1: report only in-scope proved Critical/High blockers; label pre-existing/speculative/non-blocking notes `NEW`. Verdict: `PASS` or `FAIL`.
+<!-- SECTION:R2 -->
+R2+: mark frozen IDs `FIXED`/`OPEN`, flag still-failing prior probes, state prev/curr proved blocker counts, and verify prior Critical IDs on this SHA. Report `REGRESSION` (`D<round>-<id>`) only when the same probe/trace passes on prev SHA, fails on candidate, and pinpoints the causal fix hunk; label other notes `NEW`. Verdict: `PASS` or `FAIL`.
+<!-- SECTION:ADVISORY -->
+Advisory: in-scope notes (`NEW`) only; no vote, no follow-up. Verdict: `ADVISORY`.
