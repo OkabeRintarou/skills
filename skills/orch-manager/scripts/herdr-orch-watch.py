@@ -169,15 +169,8 @@ DEFAULT_STATE_TEMPLATE = """# Orchestration State
 """
 
 WORKER_HANDOFF_SUFFIX = """---
-[Handoff Protocol — Mandatory]
-1. When finished or blocked, write a concise report (MAX 30 lines) to `<REPORT_PATH>` containing:
-   - Status (`DONE` or `BLOCKED`), branch & commit hash (if any)
-   - Summary (1-3 bullets)
-   - Changed files
-   - Verification commands run and PASS/FAIL result
-   - Remaining risks or questions (if any)
-2. End your FINAL ASSISTANT MESSAGE (not a shell command or tool output) with a standalone last line: write `DONE <TASK_ID>` on success, or `BLOCKED <TASK_ID>: <reason>` if blocked.
-3. Keep terminal output concise so the Manager does not need to read full scrollback."""
+[Handoff] Report (<=30L) -> `<REPORT_PATH>`: `Status: DONE|BLOCKED`, branch@SHA, Summary (1-3 bullets), Changed files, Verification (cmd: PASS/FAIL), Risks.
+End FINAL assistant message (not shell/tool output) with a standalone last line: `DONE <TASK_ID>` or `BLOCKED <TASK_ID>: <reason>`. Keep terminal reply brief."""
 
 
 def render_reference(name: str, fallback: str, substitutions: dict[str, str]) -> str:
@@ -595,16 +588,12 @@ def format_event_digest(events: Sequence[WatchEvent], state_path: Path, hint: st
     """Format at most ten event lines for a Manager wakeup."""
     lines = [f"[orch-watch] {len(events)} event(s) — state: {state_path.as_posix()}"]
     for ev in events[:10]:
-        parts = [f"- {ev.kind.upper()} {ev.target} ({ev.pane_id})"]
-        if ev.prev_status and ev.prev_status != ev.status:
-            parts.append(f"{ev.prev_status}->{ev.status}")
-        else:
-            parts.append(ev.status)
+        parts = [f"- {ev.kind.upper()} {ev.target} ({ev.pane_id})", ev.status]
         if ev.marker:
             marker_txt = f"{ev.marker.kind} {ev.marker.task_id}"
             if ev.marker.detail:
                 marker_txt += f": {ev.marker.detail[:80]}"
-            parts.append(f"marker=[{marker_txt}]")
+            parts.append(marker_txt)
         if ev.report:
             rep = f"report={ev.report.path.as_posix()} ({ev.report.lines}L)"
             if ev.report.headline:
@@ -620,8 +609,7 @@ def format_event_digest(events: Sequence[WatchEvent], state_path: Path, hint: st
     if hint:
         lines.append(hint)
     lines.append(
-        f"Next (orch-manager skill): if you lack context (e.g. after /clear), read {state_path.as_posix()} first; "
-        f"then read only the listed report(s), update {state_path.as_posix()}, and advance Next Action."
+        "Next (orch-manager): if cleared, read STATE.md first; read listed report(s) only, update STATE.md, advance Next Action."
     )
     return sanitize_for_agent_ui("\n".join(lines))
 
@@ -2497,6 +2485,23 @@ def check_review_dispatch(registry: dict[str, Any], task: str, pane: str, gated:
     require_review(not any(task in gate["assignments"] for gate in registry["gates"].values()), "review task ID already used")
 
 
+_REVIEW_SECTION_RE = re.compile(r"^<!--\s*SECTION:([A-Z0-9_]+)\s*-->$", re.M)
+
+
+def _select_review_sections(raw: str, role: str, round_no: int) -> str:
+    matches = list(_REVIEW_SECTION_RE.finditer(raw))
+    if not matches:
+        return raw.strip()
+    sections: dict[str, str] = {}
+    for idx, match in enumerate(matches):
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+        sections[match.group(1)] = raw[start:end].strip()
+    branch = "ADVISORY" if role == "advisory" else ("R1" if round_no <= 1 else "R2")
+    parts = [sections[key] for key in ("COMMON", branch) if sections.get(key)]
+    return "\n".join(parts) if parts else raw.strip()
+
+
 def reserve_review(args: argparse.Namespace, orch_dir: Path, pane: str) -> tuple[str, dict[str, Any]]:
     role = args.review_role
     reports = orch_dir / "reports"
@@ -2522,16 +2527,34 @@ def reserve_review(args: argparse.Namespace, orch_dir: Path, pane: str) -> tuple
         round_no = max(1, gate["round"] + (role == "blocking"))
         attempt = dict(role=role, pane=pane, round=round_no, sha=gate["candidate"], reserved_ns=time.time_ns())
         template = "coder-fix-prompt.md" if role == "fix" else "reviewer-prompt.md"
-        instructions = render_reference(template, "", {}).strip()
+        raw_instructions = render_reference(template, "", {}).strip()
+        instructions = raw_instructions if role == "fix" else _select_review_sections(raw_instructions, role, round_no)
         require_review(instructions, f"missing review prompt template: {template}")
-        prior = reports / f"{gate['last_review']}.md" if gate["last_review"] else "-"
-        first = next((reports / f"{task}.md" for task, entry in attempts.items()
-                      if entry["role"] == "blocking" and entry["round"] == 1 and entry.get("verdict")), "-")
-        header = (f"Gate: {args.review_gate} | role: {role} | review_round: {round_no} | SHA: {attempt['sha']}\n"
-                  f"Initial SHA: {gate['initial']} | Previous reviewed SHA: {gate['reviewed'] or '-'}\n"
-                  f"Frozen IDs: {', '.join(gate['frozen_ids']) or '-'} | Open IDs: {', '.join(gate['open_ids']) or '-'}\n"
-                  f"Critical IDs to verify on this SHA: {', '.join(gate['critical_history']) or '-'}\n"
-                  f"R1 blocking report: {first} | Prior blocking report: {prior}\nReport: {report}\n\n{instructions}")
+        prior = (reports / f"{gate['last_review']}.md").as_posix() if gate["last_review"] else ""
+        first = next(((reports / f"{task}.md").as_posix() for task, entry in attempts.items()
+                      if entry["role"] == "blocking" and entry["round"] == 1 and entry.get("verdict")), "")
+        meta = [f"Gate: {args.review_gate}", f"role: {role}", f"review_round: {round_no}", f"SHA: {attempt['sha']}"]
+        if gate["initial"] and gate["initial"] != attempt["sha"]:
+            meta.append(f"Init: {gate['initial']}")
+        if gate["reviewed"] and gate["reviewed"] != attempt["sha"]:
+            meta.append(f"Prev: {gate['reviewed']}")
+        header_lines = [" | ".join(meta)]
+        id_parts: list[str] = []
+        if gate["open_ids"]:
+            id_parts.append(f"Open: {', '.join(gate['open_ids'])}")
+        if role == "blocking" and gate["frozen_ids"]:
+            id_parts.append(f"Frozen: {', '.join(gate['frozen_ids'])}")
+        if gate["critical_history"]:
+            id_parts.append(f"Verify Critical: {', '.join(gate['critical_history'])}")
+        if id_parts:
+            header_lines.append(" | ".join(id_parts))
+        if first and prior and first != prior:
+            header_lines.append(f"R1: {first} | Prior: {prior}")
+        elif prior:
+            header_lines.append(f"Prior: {prior}")
+        elif first:
+            header_lines.append(f"R1: {first}")
+        header = "\n".join(header_lines) + f"\n\n{instructions}"
         attempts[args.task] = attempt
         if role != "advisory":
             gate.update(round=round_no, phase=REVIEW_PENDING[role])
@@ -2667,16 +2690,17 @@ def cli_parts() -> list[str]:
 
 def build_resume_message(orch_dir: Path, manager: str, extra: str = "") -> str:
     state_path = orch_dir / "STATE.md"
-    ensure_cli = shlex.join(cli_parts() + ["ensure-watcher", "--orch-dir", str(orch_dir), "--manager", manager])
-    status_cli = shlex.join(cli_parts() + ["status", "--orch-dir", str(orch_dir), "--manager", manager])
+    cli = cli_parts()
+    ensure_cli = shlex.join(cli + ["ensure-watcher", "--orch-dir", str(orch_dir), "--manager", manager])
+    status_cli = shlex.join(cli + ["status", "--orch-dir", str(orch_dir), "--manager", manager])
+    review_cli = shlex.join(cli + ["review", "list", "--orch-dir", str(orch_dir)])
     msg = (
-        f"[orch-manager resume] 读取 `{state_path.as_posix()}`，运行 `{ensure_cli}` 确保 watcher 在运行（幂等，已运行则不重复启动），"
-        f"运行 `{status_cli}` 核对各 worker 状态，"
-        f"如有新完成任务仅读取对应 `{orch_dir.as_posix()}/reports/<task_id>.md`，"
-        f"更新 `{state_path.as_posix()}` 并按 Next Action 继续推进。"
+        f"[orch-manager resume] Reload `orch-manager` skill if cleared; read `{state_path.as_posix()}` first, "
+        f"run `{ensure_cli}`, `{status_cli}`, and `{review_cli}`; "
+        f"read only new reports, update STATE.md, continue Next Action."
     )
     if extra:
-        msg += f"\n补充说明：{extra.strip()}"
+        msg += f"\nNote: {extra.strip()}"
     return msg
 
 
@@ -3994,15 +4018,15 @@ def process_clear_request(
     ready, defer_reason = ensure_input_idle(target, "clear resume")
     if not ready:
         return "waiting", defer_reason
-    extra = "上下文已按你的请求清空，这是自动恢复。"
+    extra = "auto-cleared as requested."
     clear_notes = [str(n) for n in req.get("clear_notes") or []]
     if clear_notes:
         extra += (
-            f"\nwatcher 在 /clear 时自动确认了 CLI 弹窗：{'; '.join(clear_notes)}。"
-            "请按 STATE.md 的 Next Action 重建需要的定时任务（manage_schedule / /every / /after）。"
+            f" Watcher confirmed /clear dialog(s): {'; '.join(clear_notes)}; "
+            "recreate needed schedules from STATE.md Next Action."
         )
     if stashed_path is not None:
-        extra += f"\nNote: idle user draft stashed at {stashed_path.as_posix()} and will be restored when you return to idle."
+        extra += f" Idle draft stashed at {stashed_path.as_posix()} (restores when idle)."
     msg = build_resume_message(orch_dir, target, extra)
     try:
         client.prompt_agent(target, msg, verify=True)
@@ -4286,9 +4310,8 @@ def cmd_watch(args: argparse.Namespace, client: HerdrClient) -> int:
         if args.notify and pending_notify and not clear_pending:
             budget_hit = args.clear_after > 0 and wakeups_since_clear + 1 >= args.clear_after
             gate.hint = (
-                f"Context budget: {wakeups_since_clear + 1} wakeups since your last /clear. After updating STATE.md, "
-                f"run `{shlex.join(cli_parts() + ['request-clear', '--orch-dir', str(orch_dir), '--manager', args.notify])}` "
-                f"as the LAST step of this turn; the watcher will /clear and resume you."
+                f"Context budget ({wakeups_since_clear + 1} wakeups): update STATE.md, then run "
+                f"`{shlex.join(cli_parts() + ['request-clear', '--orch-dir', str(orch_dir), '--manager', args.notify])}` LAST."
             ) if budget_hit else ""
             delivered, reason = try_notify_manager(client, args.notify, pending_notify, state_path, gate)
             if reason and reason != last_notify_reason and not args.quiet:

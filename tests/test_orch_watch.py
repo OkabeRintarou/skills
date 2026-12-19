@@ -1987,6 +1987,13 @@ class OrchWatchUnitTests(unittest.TestCase):
 
         echoed = mod.build_worker_prompt("Do X", "T-04", self.orch_dir / "reports")
         self.assertIsNone(mod.parse_terminal_marker(echoed))
+        # Both the reference file and inline fallback must match and never self-trigger marker detection.
+        ref_suffix = (SCRIPT_PATH.parent.parent / "references/worker-prompt-suffix.md").read_text(encoding="utf-8").strip()
+        self.assertEqual(mod.WORKER_HANDOFF_SUFFIX.strip(), ref_suffix)
+        fallback_echo = mod.WORKER_HANDOFF_SUFFIX.replace("<TASK_ID>", "T-04").replace(
+            "<REPORT_PATH>", (self.orch_dir / "reports/T-04.md").as_posix()
+        )
+        self.assertIsNone(mod.parse_terminal_marker(f"Do X\n\n{fallback_echo}\n"))
 
     def test_output_fingerprint_ignores_timers(self) -> None:
         a = mod.output_fingerprint("compiling foo\n• Working (12s • esc to interrupt)\n")
@@ -2045,8 +2052,11 @@ class OrchWatchUnitTests(unittest.TestCase):
         digest = mod.format_event_digest(events, self.orch_dir / "STATE.md")
         self.assertIn("COMPLETED worker-be", digest)
         self.assertIn("T-01.md", digest)
-        # Self-contained: a Manager cleared with /clear can resume from the wakeup alone.
-        self.assertIn(f"read {(self.orch_dir / 'STATE.md').as_posix()} first", digest)
+        # Self-contained: a Manager cleared with /clear can resume from the wakeup alone,
+        # while keeping state_path once in the header to save tokens.
+        state_posix = (self.orch_dir / "STATE.md").as_posix()
+        self.assertEqual(digest.count(state_posix), 1)
+        self.assertIn("if cleared, read STATE.md first", digest)
         self.assertLessEqual(len(digest.splitlines()), 10)
 
     def test_blocked_and_stall_and_exit_events(self) -> None:
@@ -2621,8 +2631,13 @@ class OrchWatchUnitTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             args = parser.parse_args(["--session", "isolated", "resume", "manager", "--orch-dir", str(self.orch_dir), "--dry-run"])
             self.assertEqual(mod.cmd_resume(args, self.client), 0)
-        self.assertIn(f"status --orch-dir {self.orch_dir}", out.getvalue())
-        self.assertNotIn("--session", out.getvalue())
+        resume_out = out.getvalue()
+        self.assertIn("Reload `orch-manager` skill", resume_out)
+        self.assertIn(f"read `{(self.orch_dir / 'STATE.md').as_posix()}` first", resume_out)
+        self.assertIn(f"ensure-watcher --orch-dir {self.orch_dir}", resume_out)
+        self.assertIn(f"status --orch-dir {self.orch_dir}", resume_out)
+        self.assertIn(f"review list --orch-dir {self.orch_dir}", resume_out)
+        self.assertNotIn("--session", resume_out)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             args = parser.parse_args(["--machine", "remote", "resume", "manager", "--orch-dir", str(self.orch_dir), "--dry-run"])
@@ -3008,7 +3023,14 @@ class ReviewGateTests(unittest.TestCase):
         status, prompt = self.assign("blocking", "review-1", "--dry-run")
         self.assertEqual(status, 0, prompt)
         self.assertIn(f"role: blocking | review_round: 1 | SHA: {self.initial}", prompt)
-        self.assertIn("# Review Assignment", prompt)
+        self.assertIn("# Review\n", prompt)
+        self.assertIn("R1: report only in-scope", prompt)
+        self.assertNotIn("R2+:", prompt)
+        self.assertNotIn("Advisory:", prompt)
+        self.assertNotIn("Initial SHA:", prompt)
+        self.assertNotIn("Previous reviewed SHA:", prompt)
+        self.assertNotIn("Frozen IDs:", prompt)
+        self.assertNotIn("Report: ", prompt)
         self.assertIn(str(self.orch / "reports/review-1.md"), prompt)
         self.assertFalse((self.orch / "tasks.json").exists())
         self.assertEqual(self.fake.prompt_commands, [])
@@ -3076,8 +3098,20 @@ class ReviewGateTests(unittest.TestCase):
         self.verdict("review-1", "fail", "--open-ids", "H1")
         self.fix_after_failure()
         self.assertEqual(self.row()["selected"], "")
-        self.assertIn("# Review Fix Assignment", self.fake.prompts[-1][1])
+        fix_prompt = self.fake.prompts[-1][1]
+        self.assertIn("# Review Fix\n", fix_prompt)
+        self.assertNotIn("Prev:", fix_prompt)
+        self.assertIn("Open: H1", fix_prompt)
+        self.assertIn(f"Prior: {(self.orch / 'reports/review-1.md').as_posix()}", fix_prompt)
         self.assertEqual(self.assign("blocking", "review-2")[0], 0)
+        r2_prompt = self.fake.prompts[-1][1]
+        self.assertIn("R2+:", r2_prompt)
+        self.assertNotIn("R1: report only", r2_prompt)
+        self.assertNotIn("Advisory:", r2_prompt)
+        self.assertIn(f"Prev: {self.initial}", r2_prompt)
+        self.assertIn("Frozen: H1", r2_prompt)
+        self.assertIn(f"Prior: {(self.orch / 'reports/review-1.md').as_posix()}", r2_prompt)
+        self.assertNotIn("R1: /", r2_prompt)
         self.report("review-2")
         self.assertEqual(self.record("review-2", "fail", "--open-ids", "new-fault")[0], 2)
         self.assertEqual(self.record("review-2", "pass", "--sha", self.initial, "--fixed-ids", "H1")[0], 2)
@@ -3194,6 +3228,34 @@ class ReviewGateTests(unittest.TestCase):
         self.assertEqual((row["phase"], row["selected"], row["critical_ids"]), ("ACCEPTED_WITH_RISKS", self.fixed, []))
         self.assertEqual(row["open_ids"], ["D2-H1"])
         self.assertEqual(row["flags"], ["REVIEW_UNAVAILABLE", "UNVERIFIED_FIX_DIFF"])
+
+    def test_review_prompt_section_filtering_and_header_pruning(self) -> None:
+        self.assertEqual(self.open("--advisory", "advisor")[0], 0)
+        status, adv_prompt = self.assign("advisory", "adv-1", "--dry-run", pane="advisor")
+        self.assertEqual(status, 0, adv_prompt)
+        self.assertIn("Advisory: in-scope notes", adv_prompt)
+        self.assertNotIn("R1: report only", adv_prompt)
+        self.assertNotIn("R2+:", adv_prompt)
+        self.assertNotIn("Open:", adv_prompt)
+        self.assertNotIn("Prior:", adv_prompt)
+
+        self.assertEqual(self.assign("blocking", "review-1")[0], 0)
+        self.verdict("review-1", "fail", "--critical-ids", "C1", "--open-ids", "H1")
+        self.fix_after_failure()
+        self.assertEqual(self.assign("blocking", "review-2")[0], 0)
+        r2_prompt = self.fake.prompts[-1][1]
+        self.assertIn("Verify Critical: C1", r2_prompt)
+        self.assertIn(f"Prior: {(self.orch / 'reports/review-1.md').as_posix()}", r2_prompt)
+        self.assertNotIn("R1: /", r2_prompt)
+        self.verdict("review-2", "fail", "--fixed-ids", "C1,H1", "--open-ids", "D2-H1")
+        self.fix_after_failure("fix-2", "c" * 40)
+        self.assertEqual(self.assign("blocking", "review-3")[0], 0)
+        r3_prompt = self.fake.prompts[-1][1]
+        self.assertIn(
+            f"R1: {(self.orch / 'reports/review-1.md').as_posix()} | Prior: {(self.orch / 'reports/review-2.md').as_posix()}",
+            r3_prompt,
+        )
+        self.assertEqual(mod._select_review_sections("Plain fallback", "blocking", 2), "Plain fallback")
 
     def test_corrupt_registry_and_unmounted_gated_operations_fail_closed(self) -> None:
         missing = self.orch.parent / "unmounted"
